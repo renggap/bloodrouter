@@ -165,10 +165,12 @@ const R_API_GET: u32 = 21u32
 const R_API_POST: u32 = 25u32
 const R_API_DELETE: u32 = 29u32
 const R_API_USAGE: u32 = 24u32
+const R_UPDATE_CHECK: u32 = 33u32
+const R_UPDATE_APPLY: u32 = 34u32
 const R_INDEX: u32 = 40u32
 
 pub layer Api: http.Exchange needs {
-    sql.Db, std.sys.Clock, std.sys.Random, Auth, Xlate, Breaker, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, http.Client,
+    sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, Auth, Xlate, Breaker, Restarter, DlOpts, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, http.Client,
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_INDEX)?
@@ -187,6 +189,8 @@ pub layer Api: http.Exchange needs {
         b.add(.Post, "/api/combos", R_API_POST + 2u32)?
         b.add(.Delete, "/api/combos", R_API_DELETE + 2u32)?
         b.add(.Get, "/api/usage", R_API_USAGE)?
+        b.add(.Get, "/api/update/check", R_UPDATE_CHECK)?
+        b.add(.Post, "/api/update/apply", R_UPDATE_APPLY)?
         // No catch-all patterns: the router rejects a `{param}` sibling of a literal at the same
         // segment, so gateway routes are listed explicitly and everything else falls to 404.
         b.add(.Post, "/v1/chat/completions", R_V1_CHAT)?
@@ -233,6 +237,14 @@ pub layer Api: http.Exchange needs {
             let r = try { api(meta, req)? } catch {
                 _ => return .Reply(json_err(500u16, "internal error")),
             }
+            return .Reply(r)
+        }
+        if rid == R_UPDATE_CHECK || rid == R_UPDATE_APPLY {
+            let ok = try { session_ok(req)? } catch {
+                _ => false,
+            }
+            if !ok { return .Reply(json_err(401u16, "unauthenticated")) }
+            let r = if rid == R_UPDATE_CHECK { handle_update_check(req) } else { handle_update_apply(req) }
             return .Reply(r)
         }
         if http.unmatched_response(req) is .Some(r) {
@@ -293,7 +305,12 @@ fn log_usage(flight: u64) needs { Xlate, Breaker, sql.Db } fails { sql.Error } {
 
 pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict, std.os.Errno } {
     provide { std.sys.Host } {
-        let db_path = "/home/bloodrouter/data/bloodrouter.db"
+        // PORT and BLOODROUTER_DB env override the defaults (test instances, non-systemd installs).
+        let db_path = match std.sys.Env.var("BLOODROUTER_DB") { .Some(v) => v, .None => "/home/bloodrouter/data/bloodrouter.db" }
+        let port: u16 = match std.sys.Env.var("PORT") { .Some(v) => (try { std.num.parse_i64(v)? } catch { _ => 20130i64 }).to_u16(), .None => 20130u16 }
+        let test_ca: str = match std.sys.Env.var("BR_TEST_CA") { .Some(p) => std.sys.Fs.read_text(p) catch { _ => "" }, .None => "" }
+        if test_ca == "" {
+            // Production stack: stock Client.Host bundle, system CA roots.
         provide {
             sql.sqlite.Open(db_path, readers: 2u64, busy_ms: 5000u64),
             http.Ticker.None,
@@ -305,14 +322,46 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict, std.
             Auth.Live(std.sync.Mutex.new<Limiter>(Limiter.new())),
             Xlate.Live(std.sync.Mutex.new<std.Map<u64, Flight>>([])),
             Breaker.Live(std.sync.Mutex.new<std.Map<str, Brk>>([])),
+            Restarter.Live(restart_command()),
+            DlOpts.Live(dl_extra()),
             Api,
         } {
             init_db()?
-            let (srv, handle) = http.BoundServer.bind(.{ addr: http.ANY_ADDR, port: 20130u16, drain_ms: 2000u64 })?
+            let (srv, handle) = http.BoundServer.bind(.{ addr: http.ANY_ADDR, port, drain_ms: 2000u64 })?
             defer handle.release()
             std.sys.Stdio.eprintln("bloodrouter listening on http://0.0.0.0:${srv.port()}")
             srv.run()?
         }
         0u8
+        } else {
+            // TEST BUILD ONLY (BR_TEST_CA set, never in prod): hand-wired Client.Live stack (the Host bundle cannot pin
+            // a service) with a test CA via TlsRoots.Test, so the update feed can be a local https fake.
+        provide {
+            sql.sqlite.Open(db_path, readers: 2u64, busy_ms: 5000u64),
+            std.sys.TlsRoots = std.sys.TlsRoots.Test,
+            std.sys.TlsRoots.TestControl = std.sys.TlsRoots.Test,
+            http.Ticker.None,
+            http.SseHub.Memory(.{}),
+            http.WorkerLane.None,
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.Client.Live,
+            http.PipeLane.Live(.{ client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true), max_in_flight: 64u64 }),
+            Auth.Live(std.sync.Mutex.new<Limiter>(Limiter.new())),
+            Xlate.Live(std.sync.Mutex.new<std.Map<u64, Flight>>([])),
+            Breaker.Live(std.sync.Mutex.new<std.Map<str, Brk>>([])),
+            Restarter.Live(restart_command()),
+            DlOpts.Live(dl_extra()),
+            Api,
+        } {
+            std.sys.TlsRoots.TestControl.set_pem(std.bytes.of_str(test_ca))
+            init_db()?
+            let (srv, handle) = http.BoundServer.bind(.{ addr: http.ANY_ADDR, port, drain_ms: 2000u64 })?
+            defer handle.release()
+            std.sys.Stdio.eprintln("bloodrouter listening on http://0.0.0.0:${srv.port()} (test build)")
+            srv.run()?
+        }
+        0u8
+        }
     }
 }

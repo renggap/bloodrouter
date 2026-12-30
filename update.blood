@@ -1,0 +1,359 @@
+// Self-update: compare VERSION with the latest GitHub release, expose it to the dashboard, and
+// swap the running binary in place (download -> sha256 -> rename) before systemd restarts the unit.
+namespace bloodrouter
+
+// Single source of truth for the running build. package.blood must match (test/smoke.sh asserts it).
+pub const VERSION: str = "0.1.2"
+
+const REPO: str = "renggap/bloodrouter"
+const RELEASES_URL: str = "https://api.github.com/repos/${REPO}/releases/latest"
+const ASSET: str = "bloodrouter-linux-x86_64"
+const CHECK_TTL_S: i64 = 3600i64   // cache the GitHub lookup; unauthenticated API allows 60 req/h per IP
+const DOWNLOAD_TIMEOUT_NS: u64 = 180_000_000_000u64
+
+pub struct ReleaseInfo { tag: str, notes: str, url: str, published_at: str, asset_url: str }
+
+@derive(std.Json)
+pub struct UpdateCheck {
+    current: str, latest: str, update_available: bool, notes: str, url: str, published_at: str, checked_at: i64, error: str,
+}
+
+@derive(std.Json)
+pub struct UpdateResult { ok: bool, version: str, restarting: bool, message: str }
+
+// ---- pure helpers (unit-tested) ----
+
+// "1.2.3" -> [1,2,3]; non-numeric parts and a leading "v" are tolerated; missing parts are 0.
+pub fn semver_parts(v: str) -> Vec<i64> {
+    let s = if v.starts_with("v") { v[1u64..v.len()].clone() } else { v.clone() }
+    let core = s.split("+")[0].split("-")[0]
+    let out: Vec<i64> = []
+    for part in core.split(".") {
+        let t = part.trim()
+        let n = 0i64
+        for i in 0u64..t.len() {
+            let ch = t.byte(i)
+            if ch < 48u8 || ch > 57u8 { break }
+            n = n * 10i64 + (ch.to_i64() - 48i64)
+        }
+        out.push(n)
+    }
+    out
+}
+
+// -1 a<b, 0 equal, 1 a>b
+pub fn semver_cmp(a: str, b: str) -> i64 {
+    let x = semver_parts(a)
+    let y = semver_parts(b)
+    for i in 0u64..3u64 {
+        let xa = if i < x.len() { x[i] } else { 0i64 }
+        let ya = if i < y.len() { y[i] } else { 0i64 }
+        if xa != ya { return if xa < ya { -1i64 } else { 1i64 } }
+    }
+    0i64
+}
+
+pub fn is_newer(candidate: str, current: str) -> bool {
+    candidate != "" && semver_cmp(candidate, current) > 0i64
+}
+
+// Pick the linux asset download URL out of a GitHub release JSON document. "" when absent.
+pub fn asset_url(release: std.json.Value, name: str) -> str {
+    for a in jitems(jget(release, "assets")) {
+        if jstr_of(jget(a, "name")) == name { return jstr_of(jget(a, "browser_download_url")) }
+    }
+    ""
+}
+
+pub fn parse_release(release: std.json.Value) -> ReleaseInfo {
+    let tag = jstr_of(jget(release, "tag_name"))
+    ReleaseInfo {
+        tag: tag.clone(),
+        notes: jstr_of(jget(release, "body")),
+        url: jstr_of(jget(release, "html_url")),
+        published_at: jstr_of(jget(release, "published_at")),
+        asset_url: asset_url(release, ASSET),
+    }
+}
+
+// Expected sha256 hex for `name` from a SHA256SUMS document ("<hex>  <name>" per line).
+pub fn sha_for(sums: str, name: str) -> str {
+    for line in sums.split("\n") {
+        let l = line.trim()
+        if l == "" { continue }
+        let parts = l.split(" ")
+        let hex = parts[0].trim()
+        let file = l[l.len() - name.len()..l.len()].clone()
+        if file == name && hex.len() == 64u64 { return hex.lower() }
+    }
+    ""
+}
+
+fn run(cmd: str, cwd: str) -> Option<str> needs { std.sys.Process } {
+    let c = std.sys.command("sh")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, cmd)
+    std.sys.in_dir(mut c, cwd)
+    std.sys.timeout(mut c, DOWNLOAD_TIMEOUT_NS)
+    let o = try { std.sys.Process.run_status(c)? } catch {
+        _ => return .None,
+    }
+    match o.status { .Code(code) => if code == 0u8 { .Some(o.stdout) } else { .None }, _ => .None }
+}
+
+// Like `run`, but merges stderr into stdout and returns (ok, output) so callers can quote the tool's
+// own error text (curl -f writes the reason to stderr; without it a failed download is just "failed").
+fn run_verbose(cmd: str, cwd: str) -> (bool, str) needs { std.sys.Process } {
+    let c = std.sys.command("sh")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, "${cmd} 2>&1")
+    std.sys.in_dir(mut c, cwd)
+    std.sys.timeout(mut c, DOWNLOAD_TIMEOUT_NS)
+    let o = try { std.sys.Process.run_status(c)? } catch {
+        e => return (false, "${e}"),
+    }
+    match o.status {
+        .Code(code) => (code == 0u8, o.stdout),
+        _ => (false, o.stdout),
+    }
+}
+
+// One line, at most ~200 chars, of a tool's combined output: enough to see "curl: (60) SSL certificate
+// problem" in the UI/log without dumping a progress meter.
+fn brief(s: str) -> str {
+    let t = s.trim()
+    let nl: u64 = try { t.rfind("\n")? } catch { std.NotFound { .. } => u64.MAX }
+    let t = if nl < t.len() { t[nl + 1..t.len()].clone() } else { t }
+    if t.len() > 200u64 { t[0..200u64].clone() } else { t }
+}
+
+fn sh_escape(s: str) -> str {
+    "'${s.replace("'", "'\\''")}'"
+}
+
+fn exe_path() -> str needs { std.sys.Process } {
+    try { std.sys.Process.self_path()? } catch {
+        _ => return "/home/bloodrouter/bloodrouter",
+    }
+}
+
+// Latest release, cached in kv for CHECK_TTL_S. Returns the parsed info or .None on any failure (offline,
+// rate limited, GitHub down). `err` receives a short reason for the UI.
+fn latest_release() -> (Option<ReleaseInfo>, str) needs { sql.Db, std.sys.Clock, http.Client } {
+    let now = now_s()
+    // Self-hosted forks can point at their own GitHub-compatible releases feed via kv(update, releases_url).
+    let feed0 = try { kv_str("update", "releases_url")? } catch {
+        _ => "",
+    }
+    let feed = if feed0 != "" { feed0 } else { RELEASES_URL }
+    let cached_at = try { kv_str("update", "checked_at")? } catch {
+        _ => "",
+    }
+    let cached = try { kv_str("update", "release")? } catch {
+        _ => "",
+    }
+    let cached_feed = try { kv_str("update", "release_feed")? } catch {
+        _ => "",
+    }
+    if cached != "" && cached_at != "" && cached_feed == feed {
+        let age = now - (std.num.parse_i64(cached_at) ?? 0i64)
+        if age >= 0i64 && age < CHECK_TTL_S {
+            let r = parse_release(jparse(std.bytes.of_str(cached)))
+            if r.tag != "" { return (.Some(r), "") }
+        }
+    }
+    let req = try { http.ClientRequest.get(feed).with_header("User-Agent", "bloodrouter/${VERSION}")? } catch {
+        _ => return (.None, "bad request"),
+    }
+    let req = req.with_max_response_bytes(1_048_576u64)
+    let resp = try { http.Client.execute(req)? } catch {
+        e => return (.None, "fetch failed: ${http.ClientError.describe(e)}"),
+    }
+    if !resp.is_ok() {
+        return (.None, "github returned ${resp.status}")
+    }
+    let text = try { resp.text()? } catch {
+        _ => return (.None, "bad response"),
+    }
+    let v = jparse(std.bytes.of_str(text))
+    let r = parse_release(v)
+    if r.tag == "" {
+        return (.None, "no release tag")
+    }
+    let _ = try { kv_set("update", "release_feed", feed.clone())? } catch {
+        _ => (),
+    }
+    let _ = try { kv_set("update", "release", jencode(v))? } catch {
+        _ => (),
+    }
+    let _ = try { kv_set("update", "checked_at", "${now}")? } catch {
+        _ => (),
+    }
+    (.Some(r), "")
+}
+
+// GET /api/update/check (session required)
+pub fn handle_update_check(_req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, http.Client } {
+    let (r, err) = latest_release()
+    let (latest, notes, url, pub_at, asset) = match r {
+        .Some(x) => (x.tag, x.notes, x.url, x.published_at, x.asset_url),
+        .None => ("", "", "", "", ""),
+    }
+    let available = is_newer(latest, VERSION) && asset != ""
+    http.Response.json(200u16, UpdateCheck {
+        current: VERSION, latest: latest.clone(), update_available: available, notes, url,
+        published_at: pub_at, checked_at: now_s(),
+        error: if err != "" { err } else if asset == "" && latest != "" { "no ${ASSET} asset on ${latest}" } else { "" },
+    }).with_header("Cache-Control", "no-store")
+}
+
+// POST /api/update/apply (session required). Downloads the asset next to the running binary, verifies
+// sha256 against SHA256SUMS, keeps the previous binary as .prev, then schedules a restart.
+// Extra curl flags for the release download. Empty in production. A test build (BR_TEST_CA set) points curl at
+// the same test CA so the fake release server can be a local https endpoint.
+pub shareable service DlOpts {
+    fn extra() -> str
+}
+
+pub fn dl_extra() -> str needs { std.sys.Process, std.sys.Env } {
+    match std.sys.Env.var("BR_TEST_CA") { .Some(p) => "--cacert '${p}'", .None => "" }
+}
+
+pub layer DlOpts.Live(extra: str): DlOpts needs { std.sys.Process } {
+    fn extra() -> str {
+        extra.clone()
+    }
+}
+
+pub fn handle_update_apply(_req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, http.Client, std.sys.Process, std.sys.Fs, Restarter, DlOpts } {
+    let (rel, err) = latest_release()
+    let r = match rel {
+        .Some(x) => x,
+        .None => return json_err(502u16, "cannot determine latest release: ${err}"),
+    }
+    if r.asset_url == "" { return json_err(502u16, "release ${r.tag} has no ${ASSET} asset") }
+    if !is_newer(r.tag, VERSION) { return http.Response.json(200u16, UpdateResult { ok: true, version: VERSION, restarting: false, message: "already on the latest version" }) }
+    let exe = exe_path()
+    let dir = std.path.parent(exe) catch {
+        _ => return json_err(500u16, "cannot locate binary directory"),
+    }
+    let new_path = std.path.join(dir, "bloodrouter.new")
+    let sum_path = std.path.join(dir, "SHA256SUMS.new")
+    let extra = DlOpts.extra()
+    let cmd = "curl -fsSL ${extra} --retry 3 --max-time 170 -o ${sh_escape(new_path)} ${sh_escape(r.asset_url)} && curl -fsSL ${extra} --retry 3 --max-time 30 -o ${sh_escape(sum_path)} $(dirname ${sh_escape(r.asset_url)})/SHA256SUMS"
+    let (ok, out) = run_verbose(cmd, dir)
+    if !ok {
+        let _ = run("rm -f ${sh_escape(new_path)} ${sh_escape(sum_path)}", dir)
+        return json_err(502u16, "download failed: ${brief(out)}")
+    }
+    let sums = try { std.sys.Fs.read_text(sum_path)? } catch {
+        _ => "",
+    }
+    let want = sha_for(sums, ASSET)
+    if want == "" {
+        let _ = run("rm -f ${sh_escape(new_path)} ${sh_escape(sum_path)}", dir)
+        return json_err(502u16, "SHA256SUMS has no entry for ${ASSET}")
+    }
+    let got = run("sha256sum ${sh_escape(new_path)} | cut -d' ' -f1", dir) ?? ""
+    let got = got.trim().lower()
+    if got != want {
+        let _ = run("rm -f ${sh_escape(new_path)} ${sh_escape(sum_path)}", dir)
+        return json_err(502u16, "checksum mismatch (expected ${want}, got ${got})")
+    }
+    // sanity: a real build is several MB
+    let size_ok = run("test $(stat -c %s ${sh_escape(new_path)}) -gt 1000000", dir) is .Some(_)
+    if !size_ok {
+        let _ = run("rm -f ${sh_escape(new_path)} ${sh_escape(sum_path)}", dir)
+        return json_err(502u16, "downloaded file is too small")
+    }
+    // Atomic swap: rename the running binary to .prev, move the new one into place, fix mode.
+    let swap = "chmod 755 ${sh_escape(new_path)} && rm -f ${sh_escape(exe)}.prev && mv ${sh_escape(exe)} ${sh_escape(exe)}.prev && mv ${sh_escape(new_path)} ${sh_escape(exe)} && rm -f ${sh_escape(sum_path)}"
+    if run(swap, dir) is .None {
+        let _ = run("mv ${sh_escape(exe)}.prev ${sh_escape(exe)} 2>/dev/null; rm -f ${sh_escape(new_path)}", dir)
+        return json_err(500u16, "could not replace binary (check write permission on ${dir})")
+    }
+    let _ = try { kv_set("update", "release", "")? } catch {
+        _ => (),
+    }
+    Restarter.schedule()
+    http.Response.json(200u16, UpdateResult { ok: true, version: r.tag, restarting: true, message: "updated to ${r.tag}; restarting" })
+}
+
+// Restarter: a tiny service so the request path never touches std.sys.Env (not shareable, so the http
+// worker refuses to reach it). main() reads the environment once and bakes the command into the layer.
+pub shareable service Restarter {
+    fn schedule()
+}
+
+// Command that restarts this process after the response flushes. Only a process started by a systemd unit
+// (INVOCATION_ID is set by systemd) asks systemd to restart BLOODROUTER_UNIT (default "bloodrouter").
+// Anything else (tests, manual runs, containers) exits via SIGTERM so its supervisor or operator restarts it.
+// Never touches a unit we were not started by.
+pub fn restart_command() -> str needs { std.sys.Process, std.sys.Env } {
+    let pid = std.sys.Process.pid().to_i64()
+    let unit = match std.sys.Env.var("BLOODROUTER_UNIT") { .Some(u) => u, .None => "bloodrouter" }
+    if std.sys.Env.var("INVOCATION_ID") is .Some(_) { "sleep 1.5; systemctl restart ${unit}" } else { "sleep 1.5; kill -TERM ${pid}" }
+}
+
+pub layer Restarter.Live(cmd: str): Restarter needs { std.sys.Process } {
+    fn schedule() {
+        let c = std.sys.command("sh")
+        std.sys.arg(mut c, "-c")
+        std.sys.arg(mut c, cmd.clone())
+        let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+        let child = try { std.sys.spawn_io(c, opts)? } catch {
+            _ => return,
+        }
+        let r = std.sys.IoChild.detach(move child)
+        let _: u32 = std.Result.unwrap_or_else(move r) { move e => { std.sys.IoChild.abort(move e.child); 0u32 } }
+    }
+}
+
+// ---- tests ----
+test "semver compare" {
+    assert semver_cmp("0.1.1", "0.1.1") == 0i64
+    assert semver_cmp("v0.1.2", "0.1.1") == 1i64
+    assert semver_cmp("0.1.1", "v0.2.0") == -1i64
+    assert semver_cmp("1.0", "0.9.9") == 1i64
+    assert semver_cmp("0.1.10", "0.1.9") == 1i64
+    assert semver_cmp("0.1.1-rc1", "0.1.1") == 0i64
+    assert semver_cmp("x", "0.0.1") == -1i64
+    assert semver_parts("v1.2.3-beta+build").len() == 3i64.to_u64()
+    assert semver_parts("1.2.3")[2] == 3i64
+    assert is_newer("0.2.0", "0.1.1")
+    assert !is_newer("0.1.1", "0.1.1")
+    assert !is_newer("", "0.1.1")
+    assert !is_newer("0.1.0", "0.1.1")
+}
+
+test "parse github release + pick asset" {
+    let doc = jparse(std.bytes.of_str("{\"tag_name\":\"v0.2.0\",\"html_url\":\"https://github.com/x/y/releases/tag/v0.2.0\",\"published_at\":\"2026-12-31T00:00:00Z\",\"body\":\"## Changes\\n- one\\n- two\",\"assets\":[{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"https://g/x/SHA256SUMS\"},{\"name\":\"bloodrouter-linux-x86_64\",\"size\":7600000,\"browser_download_url\":\"https://g/x/bloodrouter-linux-x86_64\"}]}"))
+    let r = parse_release(doc)
+    assert r.tag == "v0.2.0"
+    assert r.asset_url == "https://g/x/bloodrouter-linux-x86_64"
+    assert r.notes.contains("one")
+    assert asset_url(doc, "nope") == ""
+    let empty = parse_release(jobj())
+    assert empty.tag == "" && empty.asset_url == ""
+}
+
+test "sha256sums lookup" {
+    let a64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b64 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let sums = "${a64}  bloodrouter-linux-x86_64\n${b64}  other-file\n"
+    assert sha_for(sums, "other-file") == b64
+    assert sha_for(sums, "bloodrouter-linux-x86_64") == a64
+    assert sha_for("", "x") == ""
+    assert sha_for("abc other", "other") == ""
+    // real format: 64 hex chars, two spaces, name
+    let hex64 = "a5e4e8c3a5e4e8c3a5e4e8c3a5e4e8c3a5e4e8c3a5e4e8c3a5e4e8c3a5e4e8c3"
+    let real = "${hex64}  bloodrouter-linux-x86_64\n1111111111111111111111111111111111111111111111111111111111111111  bloodrouter-linux-aarch64\n"
+    assert sha_for(real, "bloodrouter-linux-x86_64") == hex64
+    assert sha_for(real, "bloodrouter-linux-aarch64") == "1111111111111111111111111111111111111111111111111111111111111111"
+    assert sha_for(real, "missing") == ""
+}
+
+test "sh_escape quotes single quotes" {
+    assert sh_escape("plain") == "'plain'"
+    assert sh_escape("it's") == "'it'\\''s'"
+}
