@@ -6,3 +6,6 @@ data/
 *.db-shm
 *.db-wal
 /target/
+bloodrouter.prev
+bloodrouter.new
+SHA256SUMS.new
