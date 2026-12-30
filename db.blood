@@ -103,6 +103,14 @@ SELECT substr(timestamp, 1, 10) AS day, json_object('p', SUM(prompt_tokens), 'c'
 FROM usage_history WHERE substr(timestamp, 1, 10) NOT IN (SELECT date_key FROM usage_daily)
 GROUP BY day;",
         },
+        .{
+            // never edit an applied migration (checksum-checked at startup); repair 002's NULL-sum days here
+            version: 3i64,
+            name: "003_usage_daily_null_repair",
+            up: "
+UPDATE usage_daily SET data = json_object('p', COALESCE(json_extract(data, '$.p'), 0), 'c', COALESCE(json_extract(data, '$.c'), 0), 'n', COALESCE(json_extract(data, '$.n'), 0))
+WHERE json_extract(data, '$.p') IS NULL OR json_extract(data, '$.c') IS NULL OR json_extract(data, '$.n') IS NULL;",
+        },
     ]
 }
 
@@ -211,8 +219,7 @@ pub fn combo_delete(id: str) needs { sql.Db } fails { sql.Error } {
 
 // ---- usage ----
 // history keeps the last USAGE_KEEP rows for the Recent list; usage_daily is the permanent per-day aggregate,
-// updated incrementally so it stays exact after history is trimmed. Streaming flights get tokens after insert
-// via usage_update, which adds the delta.
+// updated incrementally in usage_add so it stays exact after history is trimmed.
 const USAGE_KEEP: i64 = 1000i64
 
 pub fn usage_add(move r: UsageRow) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -228,22 +235,12 @@ pub fn usage_add(move r: UsageRow) -> i64 needs { sql.Db } fails { sql.Error } {
     n
 }
 
-pub fn usage_update(id: i64, pt: i64, ct: i64, status: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    let rows = sql.query_as<UsageRow>("SELECT timestamp, prompt_tokens, completion_tokens FROM usage_history WHERE id = ?", [sql.int(id)])?
-    let n = sql.exec("UPDATE usage_history SET prompt_tokens = ?, completion_tokens = ?, status = ? WHERE id = ?",
-        [sql.int(pt), sql.int(ct), sql.text(status), sql.int(id)])?
-    if rows.len() > 0u64 {
-        let o = rows[0]
-        usage_bump_day(o.timestamp[0..10], 0i64, pt - o.prompt_tokens, ct - o.completion_tokens)?
-    }
-    n
-}
 
 // Add (rows, prompt, completion) to one day's aggregate, creating it if needed.
 fn usage_bump_day(day: str, n: i64, p: i64, c: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec(
         "INSERT INTO usage_daily (date_key, data) VALUES (?, json_object('p', ?, 'c', ?, 'n', ?))
-         ON CONFLICT(date_key) DO UPDATE SET data = json_object('p', json_extract(usage_daily.data, '$.p') + ?, 'c', json_extract(usage_daily.data, '$.c') + ?, 'n', json_extract(usage_daily.data, '$.n') + ?)",
+         ON CONFLICT(date_key) DO UPDATE SET data = json_object('p', COALESCE(json_extract(usage_daily.data, '$.p'), 0) + ?, 'c', COALESCE(json_extract(usage_daily.data, '$.c'), 0) + ?, 'n', COALESCE(json_extract(usage_daily.data, '$.n'), 0) + ?)",
         [sql.text(day), sql.int(p), sql.int(c), sql.int(n), sql.int(p), sql.int(c), sql.int(n)],
     )?
 }

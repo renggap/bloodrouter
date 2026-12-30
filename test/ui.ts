@@ -103,7 +103,7 @@ try {
   chk("usage has month + day + recent tables", usageH2 === "Usage|By month|By day|Recent requests", usageH2);
   const usageText = await evaljs("document.querySelector('#main').innerText");
   chk("usage shows this month row", (usageText as string).includes(new Date().toISOString().slice(0, 7)), usageText);
-  const total = +((usageText as string).match(/\((\d+) kept, last 1000\)/) || [0, "-1"])[1];
+  const total = +((await evaljs("fetch('/api/usage').then(r=>r.json()).then(u=>u.total)")) as number);  // from API: pager text only exists when total>25
   const pages = Math.max(1, Math.ceil(total / 25));
   const recentRows = (await evaljs("document.querySelectorAll('#main table:last-of-type tr').length")) as number - 1;
   chk("recent rows = min(total,25)", recentRows === Math.min(total, 25), `rows=${recentRows} total=${total}`);
@@ -115,7 +115,7 @@ try {
     chk("next -> #/usage/2, prev enabled, page 2 text", await evaljs(`location.hash==='#/usage/2' && !document.querySelector('[data-pg=\"1\"]').disabled && document.querySelector('.pager').innerText.includes('Page 2 / ${pages}')`));
     const p2 = await evaljs("fetch('/api/usage?page=2').then(r=>r.json()).then(u=>u.recent[0].id)");
     chk("page 2 serves different rows (api)", p1 !== p2, `p1=${p1} p2=${p2}`);
-    chk("page 2 renders 25 rows", (await evaljs("document.querySelectorAll('#main table:last-of-type tr').length")) === 26);
+    chk("page 2 renders remaining rows", (await evaljs("document.querySelectorAll('#main table:last-of-type tr').length")) === Math.min(25, total - 25) + 1);
     await evaljs("location.hash='#/usage/1'"); await sleep(400);
   } else {
     chk("no pager when <=25", await evaljs("document.querySelector('.pager')===null"));

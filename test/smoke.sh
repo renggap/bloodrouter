@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # e2e smoke: mock upstream + bloodrouter + curl. Usage: test/smoke.sh
 set -u
+shopt -s lastpipe  # last pipe stage runs in this shell, so chk's pass/fail counters and the exit code see piped checks
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 LOG=/root/.jcode/scratch/br.log

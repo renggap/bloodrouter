@@ -22,8 +22,10 @@ const USAGE_PAGE: i64 = 25i64
 // ?page=N (1-based, default 1) from the raw query bytes ("page=2&x=1")
 fn usage_page(req: http.Request) -> i64 {
     let p = std.text.from_utf8_slice(http.Request.query(req)) ?? return 1i64
-    let i = p.find("page=") ?? return 1i64
-    let s = p[i + 5u64..p.len()]
+    // "&page=" anchored so ?xpage=9 does not match
+    let q = "&${p}&"
+    let i = q.find("&page=") ?? return 1i64
+    let s = q[i + 6u64..q.len()]
     let end = s.find("&") ?? s.len()
     std.num.parse_i64(s[0..end]) ?? 1i64
 }

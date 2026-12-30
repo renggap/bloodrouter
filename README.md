@@ -7,6 +7,9 @@
 AI gateway for **custom providers only**: any OpenAI- or Anthropic-compatible endpoint you point it at.
 100% [Blood](https://github.com/anomalyco/blood) 0.0.26. Single password, dashboard on `:20130`.
 
+> [!NOTE]
+> **Tiny footprint.** 7.6 MB binary, single thread, **18 MB RSS idle, unchanged after 600 streamed requests at 50 concurrency**. Runs on the smallest VPS. See [Footprint](#footprint).
+
 ## What it does
 
 - `/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic): routed to a provider by `model`.
@@ -24,9 +27,26 @@ systemd: `cp bloodrouter.service /etc/systemd/system/ && systemctl daemon-reload
 (Restart=always, RestartSec=2). Smoke tests need :20130 free: `systemctl stop bloodrouter` first, `systemctl start bloodrouter` after.
 ```
 
-Footprint: 7.6 MB binary, single thread, RSS 18 MB idle and unchanged after 600 streamed requests at 50 concurrency (peak 83 MB during startup/bursts). Runs fine on the smallest VPS.
-
 No env config. Port, data path and caps are hardcoded (`server.blood`, `package.blood`).
+
+## Footprint
+
+One binary, one thread, one SQLite file. Built to sit on the smallest VPS without being the reason you upgrade it.
+
+| Metric         | Value                                                                              |
+|----------------|------------------------------------------------------------------------------------|
+| Binary         | 7.6 MB, dynamically linked ELF (glibc `libm` only), no runtime to install          |
+| Threads        | 1                                                                                  |
+| RSS idle       | 18 MB                                                                              |
+| RSS under load | 18 MB, unchanged after 600 streamed requests at 50 concurrency                     |
+| RSS peak       | 83 MB during startup and bursts only, returns to idle afterwards                   |
+| Disk           | one SQLite file, `data/bloodrouter.db`. Usage history capped at 1000 rows; daily and monthly aggregates are permanent and tiny |
+| Dependencies   | none beyond libc. No Redis, no DB server, no Node, no container                     |
+| Config         | none. No env vars; port, paths and caps are hardcoded                              |
+
+Measured with 600 streamed `/v1/chat/completions` requests at 50 concurrent, RSS sampled at idle and after the run: identical. Streamed responses are translated chunk by chunk (`xlate_stream`), so memory per request stays flat regardless of response length. Non-stream responses are buffered, bounded by upstream body size.
+
+> Numbers above are from the project's reference VPS benchmark. Idle RSS may differ by a few MB with a different libc or kernel page size.
 
 ## API (session cookie, same as dashboard)
 
@@ -50,7 +70,7 @@ Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`
 ```
 blood check
 blood test         # 19 unit (auth, json, stream, translate, xlate)
-bash test/smoke.sh # e2e: bun mock upstream + curl, 57 checks (the printed `passed=` counter undercounts: piped `chk` calls run in subshells)
+bash test/smoke.sh # e2e: bun mock upstream + curl, 61 checks, exit 1 on any failure
 bash test/smoke.sh; (./bloodrouter &); sleep 1; bun test/ui.ts   # dashboard via headless chrome CDP, 25 checks (after smoke seeded the db)
 ```
 
