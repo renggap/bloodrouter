@@ -1,0 +1,93 @@
+// JSON tree helpers (std.json.Value is a plain enum tree on 0.0.26; no builder API).
+namespace bloodrouter
+
+pub fn jstr(move s: str) -> std.json.Value { .Str { value: s } }
+pub fn jint(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+pub fn jarr() -> std.json.Value { .List { items: std.buf.new<std.json.Value>() } }
+pub fn jobj() -> std.json.Value { .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+
+pub fn jput(move o: std.json.Value, k: str, move v: std.json.Value) -> std.json.Value {
+    match move o {
+        .Object { keys, values } => {
+            let ks = keys
+            let vs = values
+            ks.push(k.clone())
+            vs.push(move v)
+            .Object { keys: ks, values: vs }
+        }
+        other => other,
+    }
+}
+
+pub fn jpush(move a: std.json.Value, move v: std.json.Value) -> std.json.Value {
+    match move a {
+        .List { items } => {
+            let it = items
+            it.push(move v)
+            .List { items: it }
+        }
+        other => other,
+    }
+}
+
+// Read helpers: missing key or wrong type -> .Null (callers branch on is_*).
+pub fn jget(v: std.json.Value, k: str) -> std.json.Value {
+    try { v.get(k)? } catch {
+        _ => .Null,
+    }
+}
+pub fn jat(v: std.json.Value, i: u64) -> std.json.Value {
+    try { v.at(i)? } catch {
+        _ => .Null,
+    }
+}
+pub fn jstr_of(v: std.json.Value) -> str { v.as_str() ?? "" }
+pub fn jint_of(v: std.json.Value) -> i64 { v.as_i64() ?? 0i64 }
+pub fn jbool_of(v: std.json.Value) -> bool { v.as_bool() ?? false }
+pub fn jnum_of(v: std.json.Value) -> std.json.Value {
+    if v.is_number() { v } else { jint(0i64) }
+}
+
+// Iterate a Value list: returns owned clones (Value is a tree; callers need owned blocks to build output).
+pub fn jitems(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !v.is_array() { return out }
+    let i: u64 = 0u64
+    while i < v.len() {
+        out.push(jat(v, i))
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn jencode(v: std.json.Value) -> str { std.json.Value.encode(v) }
+
+pub fn join_str(sep: str, parts: Vec<str>) -> str {
+    let out: Vec<u8> = []
+    let sep_b = std.bytes.of_str(sep)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 { out.push_bytes(sep_b.view_of()) }
+        out.push_bytes(std.bytes.of_str(parts[i]).view_of())
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn jparse(bytes: [u8]) -> std.json.Value {
+    try { std.json.Value.parse_bytes(bytes)? } catch {
+        _ => .Null,
+    }
+}
+
+test "json helpers" {
+    let root = jput(jput(jobj(), "a", jint(1i64)), "b", jpush(jpush(jarr(), jstr("x")), .Null))
+    assert jencode(root) == "{\"a\":1,\"b\":[\"x\",null]}"
+    let p = jparse(std.bytes.of_str("{\"n\":5,\"s\":\"hi\",\"l\":[true,false],\"o\":{\"k\":\"v\"}}"))
+    assert jint_of(jget(p, "n")) == 5i64
+    assert jstr_of(jget(p, "s")) == "hi"
+    assert jitems(jget(p, "l")).len() == 2u64
+    assert jstr_of(jget(jget(p, "o"), "k")) == "v"
+    assert jget(p, "zzz").is_null()
+    assert jstr_of(jget(p, "n")) == ""
+}

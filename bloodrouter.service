@@ -1,0 +1,17 @@
+# bloodrouter: custom-provider AI gateway + dashboard on :20130. vansrouter (:20128) is separate, untouched.
+# Install: cp bloodrouter.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now bloodrouter
+[Unit]
+Description=bloodrouter AI gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=root
+WorkingDirectory=/home/bloodrouter
+ExecStart=/home/bloodrouter/bloodrouter
+Restart=always
+RestartSec=2
+# hardcoded caps in package.blood; no env config
+
+[Install]
+WantedBy=multi-user.target

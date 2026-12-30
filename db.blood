@@ -1,0 +1,233 @@
+// Database: schema, migrations, row structs, CRUD. `sql.sqlite` WAL.
+namespace bloodrouter
+
+// Rows double as dashboard API JSON bodies (defaults = fields a POST may omit).
+@derive(sql.Row, std.Json)
+pub struct ProviderRow {
+    pub id: str = ""
+    pub name: str = ""
+    pub base_url: str = ""
+    pub api_key: str = ""
+    pub dialect: str = "openai"        // "openai" | "anthropic"
+    pub auth_header: str = "bearer"    // "bearer" | "x-api-key"
+    @std.Json(raw: true) pub models: str = "[]"        // JSON array of model ids (raw: wire is the array itself)
+    @std.Json(raw: true) pub extra_headers: str = "{}" // JSON object
+    pub proxy_url: str = ""
+    pub priority: i64 = 0i64
+    pub is_active: i64 = 1i64
+    pub kind: str = "llm"              // "llm" | "image" | "tts" | "stt" | "embedding" | "search"
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(sql.Row, std.Json)
+pub struct KeyRow {
+    pub id: str = ""
+    pub key: str = ""                  // empty on create -> generated
+    pub name: str = ""
+    @std.Json(raw: true) pub acl: str = "{}"   // JSON {providers, combos, kinds}
+    pub is_active: i64 = 1i64
+    pub created_at: str = ""
+}
+
+@derive(sql.Row, std.Json)
+pub struct ComboRow {
+    pub id: str = ""
+    pub name: str = ""
+    pub kind: str = "fallback"         // "fallback" (others unused)
+    @std.Json(raw: true) pub models: str = "[]" // JSON array of {providerId, model}
+    pub context_length: i64 = 0i64
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(sql.Row, std.Json)
+pub struct UsageRow {
+    pub id: i64
+    pub timestamp: str
+    pub provider: str
+    pub model: str
+    pub api_key: str
+    pub api_key_name: str
+    pub endpoint: str
+    pub prompt_tokens: i64
+    pub completion_tokens: i64
+    pub cost: f64
+    pub status: str
+}
+
+@derive(sql.Row, std.Json)
+pub struct KvRow {
+    pub scope: str
+    pub key: str
+    pub value: str
+}
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        .{
+            version: 1i64,
+            name: "001_init",
+            up: "
+CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS providers (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL, api_key TEXT NOT NULL,
+  dialect TEXT NOT NULL, auth_header TEXT NOT NULL DEFAULT 'bearer', models TEXT NOT NULL DEFAULT '[]',
+  extra_headers TEXT NOT NULL DEFAULT '{}', proxy_url TEXT NOT NULL DEFAULT '', priority INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1, kind TEXT NOT NULL DEFAULT 'llm', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_providers_kind ON providers(kind);
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT, acl TEXT NOT NULL DEFAULT '{}',
+  is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS combos (
+  id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, models TEXT NOT NULL,
+  context_length INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS kv (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key));
+CREATE TABLE IF NOT EXISTS usage_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, provider TEXT, model TEXT, api_key TEXT, api_key_name TEXT,
+  endpoint TEXT, prompt_tokens INTEGER DEFAULT 0, completion_tokens INTEGER DEFAULT 0, cost REAL DEFAULT 0, status TEXT);
+CREATE INDEX IF NOT EXISTS idx_uh_ts ON usage_history(timestamp DESC);
+CREATE TABLE IF NOT EXISTS usage_daily (date_key TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS request_details (
+  id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, provider TEXT, model TEXT, api_key TEXT, status TEXT, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_rd_ts ON request_details(timestamp DESC);
+",
+        },
+    ]
+}
+
+pub fn init_db() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate(migrations())?
+}
+
+pub fn now_iso() -> str needs { sql.Db } fails { sql.Error } {
+    // SQLite is the clock: no std.time dependency for one timestamp.
+    sql.scalar<str>("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [])?
+}
+
+// ---- kv ----
+pub fn kv_get(scope: str, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<KvRow>("SELECT scope, key, value FROM kv WHERE scope = ? AND key = ?", [sql.text(scope), sql.text(key)])?
+    match row {
+        .Some(r) => .Some(move r.value),
+        .None => .None,
+    }
+}
+
+pub fn kv_set(scope: str, key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO kv (scope, key, value) VALUES (?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value", [sql.text(scope), sql.text(key), sql.text(value)])?
+}
+
+// Atomically set a kv entry only if it does not already exist. Returns true if inserted.
+pub fn kv_set_if_absent(scope: str, key: str, value: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql.exec("INSERT OR IGNORE INTO kv (scope, key, value) VALUES (?, ?, ?)", [sql.text(scope), sql.text(key), sql.text(value)])?
+    n > 0i64
+}
+
+pub fn kv_del(scope: str, key: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM kv WHERE scope = ? AND key = ?", [sql.text(scope), sql.text(key)])?
+}
+
+// ---- providers ----
+pub fn providers_list(kind: str) -> Vec<ProviderRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<ProviderRow>("SELECT * FROM providers WHERE kind = ? ORDER BY priority DESC, name ASC", [sql.text(kind)])?
+}
+
+pub fn provider_get(id: str) -> Option<ProviderRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<ProviderRow>("SELECT * FROM providers WHERE id = ?", [sql.text(id)])?
+}
+
+pub fn provider_save(move r: ProviderRow) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO providers (id, name, base_url, api_key, dialect, auth_header, models, extra_headers, proxy_url, priority, is_active, kind, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name, base_url=excluded.base_url, api_key=excluded.api_key,
+         dialect=excluded.dialect, auth_header=excluded.auth_header, models=excluded.models, extra_headers=excluded.extra_headers,
+         proxy_url=excluded.proxy_url, priority=excluded.priority, is_active=excluded.is_active, kind=excluded.kind, updated_at=excluded.updated_at",
+        [sql.text(r.id), sql.text(r.name), sql.text(r.base_url), sql.text(r.api_key), sql.text(r.dialect),
+         sql.text(r.auth_header), sql.text(r.models), sql.text(r.extra_headers), sql.text(r.proxy_url),
+         sql.int(r.priority), sql.int(r.is_active), sql.text(r.kind), sql.text(r.created_at), sql.text(r.updated_at)],
+    )?
+}
+
+pub fn provider_delete(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM providers WHERE id = ?", [sql.text(id)])?
+}
+
+// ---- api keys ----
+pub fn keys_list() -> Vec<KeyRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<KeyRow>("SELECT * FROM api_keys ORDER BY created_at DESC", [])?
+}
+
+pub fn key_get_by_key(key: str) -> Option<KeyRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<KeyRow>("SELECT * FROM api_keys WHERE key = ? AND is_active = 1", [sql.text(key)])?
+}
+
+pub fn key_save(move r: KeyRow) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO api_keys (id, key, name, acl, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name, acl=excluded.acl, is_active=excluded.is_active",
+        [sql.text(r.id), sql.text(r.key), sql.text(r.name), sql.text(r.acl), sql.int(r.is_active), sql.text(r.created_at)],
+    )?
+}
+
+pub fn key_delete(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM api_keys WHERE id = ?", [sql.text(id)])?
+}
+
+// ---- combos ----
+pub fn combos_list() -> Vec<ComboRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<ComboRow>("SELECT * FROM combos ORDER BY name ASC", [])?
+}
+
+pub fn combo_get(id: str) -> Option<ComboRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<ComboRow>("SELECT * FROM combos WHERE id = ?", [sql.text(id)])?
+}
+pub fn combo_get_by_name(name: str) -> Option<ComboRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<ComboRow>("SELECT * FROM combos WHERE name = ?", [sql.text(name)])?
+}
+
+pub fn combo_save(move r: ComboRow) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO combos (id, name, kind, models, context_length, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, models=excluded.models, context_length=excluded.context_length, updated_at=excluded.updated_at",
+        [sql.text(r.id), sql.text(r.name), sql.text(r.kind), sql.text(r.models), sql.int(r.context_length), sql.text(r.created_at), sql.text(r.updated_at)],
+    )?
+}
+
+pub fn combo_delete(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM combos WHERE id = ?", [sql.text(id)])?
+}
+
+// ---- usage ----
+pub fn usage_add(move r: UsageRow) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO usage_history (timestamp, provider, model, api_key, api_key_name, endpoint, prompt_tokens, completion_tokens, cost, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(r.timestamp), sql.text(r.provider), sql.text(r.model), sql.text(r.api_key), sql.text(r.api_key_name),
+         sql.text(r.endpoint), sql.int(r.prompt_tokens), sql.int(r.completion_tokens), sql.real(r.cost), sql.text(r.status)],
+    )?
+}
+
+pub fn usage_update(id: i64, pt: i64, ct: i64, status: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("UPDATE usage_history SET prompt_tokens = ?, completion_tokens = ?, status = ? WHERE id = ?",
+        [sql.int(pt), sql.int(ct), sql.text(status), sql.int(id)])?
+}
+
+pub fn usage_recent(limit: i64) -> Vec<UsageRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<UsageRow>("SELECT * FROM usage_history ORDER BY id DESC LIMIT ?", [sql.int(limit)])?
+}
+
+pub fn usage_totals_by_day() -> Vec<KvRow> needs { sql.Db } fails { sql.Error } {
+    // scope = date, key = 'total', value = json {p, c, n}
+    sql.query_as<KvRow>(
+        "SELECT substr(timestamp, 1, 10) AS scope, 't' AS key, json_object('p', SUM(prompt_tokens), 'c', SUM(completion_tokens), 'n', COUNT(*)) AS value
+         FROM usage_history GROUP BY substr(timestamp, 1, 10) ORDER BY scope DESC LIMIT 30",
+        [],
+    )?
+}
+
+pub fn request_detail_add(id: str, ts: str, provider: str, model: str, api_key: str, status: str, data: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO request_details (id, timestamp, provider, model, api_key, status, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(id), sql.text(ts), sql.text(provider), sql.text(model), sql.text(api_key), sql.text(status), sql.text(data)])?
+}

@@ -1,0 +1,106 @@
+// Dashboard CRUD API: /api/providers, /api/keys, /api/combos (GET list, POST upsert, DELETE {?id}), /api/usage.
+// Auth: caller (server.blood) checks the session cookie first. Bodies are the row structs themselves.
+namespace bloodrouter
+
+@derive(std.Json)
+pub struct IdResp { ok: bool, id: str }
+
+@derive(std.Json)
+pub struct ProviderList { items: Vec<ProviderRow> }
+
+@derive(std.Json)
+pub struct KeyList { items: Vec<KeyRow> }
+
+@derive(std.Json)
+pub struct ComboList { items: Vec<ComboRow> }
+
+@derive(std.Json)
+pub struct UsageResp { days: Vec<KvRow>, recent: Vec<UsageRow> }
+
+@derive(std.Json)
+pub struct IdReq { id: str = "" }
+
+pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let rid = meta.route_id
+    let m = http.Request.method(req)
+    if rid == R_API_USAGE { return http.Response.json(200u16, UsageResp { days: usage_totals_by_day()?, recent: usage_recent(200i64)? }) }
+    // 0 providers, 1 keys, 2 combos
+    let res = (rid - R_API_GET) % 4u32
+    if m == .Get {
+        if res == 0u32 {
+            let masked: Vec<ProviderRow> = []
+            for p in providers_list("llm")? {
+                masked.push(ProviderRow { api_key: mask_key(p.api_key.clone()), ..p.clone() })
+            }
+            return http.Response.json(200u16, ProviderList { items: masked })
+        }
+        if res == 1u32 { return http.Response.json(200u16, KeyList { items: keys_list()? }) }
+        return http.Response.json(200u16, ComboList { items: combos_list()? })
+    }
+    if m == .Delete {
+        let d: IdReq = try { req.json<IdReq>()? } catch {
+            _ => return json_err(400u16, "bad json"),
+        }
+        if d.id == "" { return json_err(400u16, "missing id") }
+        if res == 0u32 { provider_delete(d.id)? }
+        if res == 1u32 { key_delete(d.id)? }
+        if res == 2u32 { combo_delete(d.id)? }
+        return http.Response.json(200u16, IdResp { ok: true, id: d.id })
+    }
+    if m == .Post {
+        let now = now_iso()?
+        if res == 0u32 {
+            let r: ProviderRow = try { req.json<ProviderRow>()? } catch {
+                _ => return json_err(400u16, "bad json"),
+            }
+            if r.base_url == "" || !jparse(std.bytes.of_str(r.models)).is_array() { return json_err(400u16, "base_url and models (JSON array) required") }
+            if r.dialect != "openai" && r.dialect != "anthropic" { return json_err(400u16, "dialect must be openai or anthropic") }
+            if r.auth_header != "bearer" && r.auth_header != "x-api-key" { return json_err(400u16, "auth_header must be bearer or x-api-key") }
+            while r.base_url.ends_with("/") { r.base_url = r.base_url[0u64..r.base_url.len() - 1u64].clone() }
+            if r.id == "" {
+                r.id = "prov-${random_hex(6u64)?}"
+            } else {
+                match provider_get(r.id.clone())? {
+                    .Some(prev) => {
+                        r.created_at = prev.created_at
+                        if r.api_key == "" { r.api_key = prev.api_key }
+                    },
+                    .None => (),
+                }
+            }
+            r.updated_at = now.clone()
+            if r.created_at == "" { r.created_at = now }
+            provider_save(move r.clone())?
+            return http.Response.json(200u16, IdResp { ok: true, id: r.id })
+        }
+        if res == 1u32 {
+            let r: KeyRow = try { req.json<KeyRow>()? } catch {
+                _ => return json_err(400u16, "bad json"),
+            }
+            if r.id == "" {
+                r.id = "key-${random_hex(6u64)?}"
+                if r.key == "" { r.key = "br-${random_hex(16u64)?}" }
+                r.created_at = now.clone()
+            }
+            key_save(move r.clone())?
+            return http.Response.json(200u16, IdResp { ok: true, id: r.id })
+        }
+        if res == 2u32 {
+            let r: ComboRow = try { req.json<ComboRow>()? } catch {
+                _ => return json_err(400u16, "bad json"),
+            }
+            if r.name == "" || !jparse(std.bytes.of_str(r.models)).is_array() { return json_err(400u16, "name and models (JSON array) required") }
+            if r.id == "" { r.id = "combo-${random_hex(6u64)?}" } else { r.created_at = combo_created_at(r.id.clone())? }
+            r.updated_at = now.clone()
+            if r.created_at == "" { r.created_at = now }
+            combo_save(move r.clone())?
+            return http.Response.json(200u16, IdResp { ok: true, id: r.id })
+        }
+    }
+    json_err(404u16, "not found")
+}
+
+fn combo_created_at(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    match combo_get(id)? { .Some(c) => c.created_at, .None => "" }
+}
+

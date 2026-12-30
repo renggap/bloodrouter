@@ -1,0 +1,60 @@
+# bloodrouter
+
+AI gateway for **custom providers only**: any OpenAI- or Anthropic-compatible endpoint you point it at.
+100% [Blood](https://github.com/anomalyco/blood) 0.0.26. Single password, dashboard on `:20130`.
+
+## What it does
+
+- `/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic): routed to a provider by `model`.
+- Cross-dialect: an OpenAI client can hit an Anthropic provider and vice versa (stream + non-stream, tools).
+  Upstream error bodies (status >= 400) pass through verbatim.
+- Combos: a named ordered fallback list `{providerId, model}`; circuit breaker opens a provider for 60s after 3 consecutive 5xx/transport failures.
+- API keys (`br-<hex>`) for clients, optional ACL `{"providers":[id],"combos":[name],"kinds":["llm"]}` (empty = allow all); usage logged with prompt/completion tokens.
+- Dashboard at `/`: providers (add/edit/delete), keys, combos, usage. Setup sets the password on first visit; dark/light theme toggle.
+
+## Run
+
+```
+blood build -o bloodrouter && ./bloodrouter      # data/bloodrouter.db, :20130
+systemd: see bloodrouter.service
+```
+
+No env config. Port, data path and caps are hardcoded (`server.blood`, `package.blood`).
+
+## API (session cookie, same as dashboard)
+
+| Method | Path                   | Body                                                                                   |
+|--------|------------------------|----------------------------------------------------------------------------------------|
+| GET    | `/api/ready`           | `{ok, setup}` (`setup:false` once a password exists)                                   |
+| POST   | `/api/setup`           | `{password}`; 409 if already set up                                                    |
+| POST   | `/api/login`           | `{password}`; 5 wrong attempts lock for 15 min, reset on success                       |
+| POST   | `/api/logout`          |                                                                                        |
+| GET    | `/api/me`              | session check                                                                          |
+| GET    | `/api/providers`       | `{items:[ProviderRow]}` with `api_key` masked (`sk-a...wxyz`, `****` if 8 chars or less) |
+| POST   | `/api/providers`       | `ProviderRow` (omit `id` to create). Blank `api_key` on update keeps the stored key. `base_url` trailing `/` stripped; `/v1`..`/v4` suffix not doubled. `dialect` `openai`\|`anthropic`, `auth_header` `bearer`\|`x-api-key`, `models` JSON array. |
+| DELETE | `/api/providers`       | `{"id"}`                                                                               |
+| GET/POST/DELETE | `/api/keys`, `/api/combos` | same shape (`KeyRow`, `ComboRow`); key auto-generated when blank; `/api/keys` POST updates `name`/`acl`/`is_active` on existing `id` |
+| GET    | `/api/usage`           | `{days:[{scope,value:JSON{p,c,n}}], recent:[UsageRow]}` (`api_key` masked, `status` `ok` or `upstream <code>`) |
+
+Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`, `/v1/models`. `/v1/responses` answers 501.
+
+## Test
+
+```
+blood check
+blood test         # 19 unit (auth, json, stream, translate, xlate)
+bash test/smoke.sh # e2e: bun mock upstream + curl, 57 checks
+bash test/smoke.sh; (./bloodrouter &); sleep 1; bun test/ui.ts   # dashboard via headless chrome CDP (after smoke seeded the db)
+```
+
+Smoke needs `bun`, `curl`, and writes logs to `/root/.jcode/scratch/` (edit `LOG`/cookie paths if your scratch dir differs). It wipes `data/bloodrouter.db`.
+
+## Layout
+
+`server.blood` routes/session, `auth.blood` argon2id + HMAC-SHA256 session tokens + API keys/ACL, `db.blood` sqlite schema + CRUD,
+`gateway.blood` routing/breaker/upstream request, `xlate.blood` per-flight response translation + usage, `stream.blood`/`translate.blood` dialect conversion,
+`api.blood` dashboard CRUD, `ui.blood` single static page, `json.blood` Value helpers.
+
+## Not built
+
+Images/audio, round-robin combos, cost tracking, per-IP login limit (limiter is global, `http.RequestMeta` exposes no peer addr on 0.0.26), blood-web client.

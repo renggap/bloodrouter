@@ -1,0 +1,227 @@
+// Gateway: /v1/* proxy to custom providers. Phase 1 = same-dialect streaming passthrough via Outcome.Pipe.
+namespace bloodrouter
+
+// ---- request parsing ----
+fn bearer_key(req: http.Request) -> str {
+    let b = req.bearer() ?? ""
+    if b.starts_with("br-") { b } else { "" }
+}
+
+// Extract "model" and "stream" from a JSON request body without a schema.
+fn body_model(body: [u8]) -> str {
+    let v = try { std.json.decode_value_bytes(body, 32u64)? } catch {
+        _ => return "",
+    }
+    let m = try { v.get("model")? } catch {
+        _ => return "",
+    }
+    m.as_str() ?? ""
+}
+
+fn body_stream(body: [u8]) -> bool {
+    let v = try { std.json.decode_value_bytes(body, 32u64)? } catch {
+        _ => return false,
+    }
+    let s = try { v.get("stream")? } catch {
+        _ => return false,
+    }
+    s.as_bool() ?? false
+}
+
+fn models_of(p: ProviderRow) -> Vec<str> {
+    try { std.json.decode<Vec<str>>(p.models)? } catch {
+        _ => [],
+    }
+}
+
+// ---- circuit breaker ----
+// ponytail: in-memory, per provider id; 3 consecutive failures (>=500 or transport) open for 60s.
+// Single process, so no sharing needed. Persist in kv if restarts must remember.
+const BR_FAILS: i64 = 3i64
+const BR_OPEN_SECS: i64 = 60i64
+
+struct Brk { fails: i64, until: i64 }
+
+pub shareable service Breaker {
+    fn allows(id: str) -> bool
+    fn record(id: str, ok: bool)
+}
+
+pub layer Breaker.Live(move st: std.sync.Mutex<std.Map<str, Brk>>): Breaker needs { std.sys.Clock } {
+    fn allows(id: str) -> bool {
+        let now = now_s()
+        st.with { m =>
+            match m.get_view(id) { .None => true, .Some(b) => now >= b.until }
+        }
+    }
+    fn record(id: str, ok: bool) {
+        let now = now_s()
+        st.with { mut m =>
+            let b = match m.get_cloned(id) { .Some(v) => v, .None => Brk { fails: 0i64, until: 0i64 } }
+            let b = if ok { Brk { fails: 0i64, until: 0i64 } } else {
+                let fails = b.fails + 1i64
+                Brk { fails, until: if fails >= BR_FAILS { now + BR_OPEN_SECS } else { 0i64 } }
+            }
+            m.insert(id.clone(), b)
+        }
+    }
+}
+
+// A combo (by name) is an ordered fallback list of {providerId, model}; otherwise match provider `models`.
+// Returns (provider, upstream model, combo name or ""). Skips inactive providers and open breakers.
+fn pick_provider(model: str) -> Option<(ProviderRow, str, str)> needs { sql.Db, Breaker } fails { sql.Error } {
+    match combo_get_by_name(model)? {
+        .Some(c) => {
+            let cname = c.name.clone()
+            for e in combo_entries(c) {
+                let p = provider_get(e.provider_id.clone())?
+                if p is .None { continue }
+                let p = if p is .Some(v) { v } else { continue }
+                if p.is_active != 1i64 || !Breaker.allows(p.id) { continue }
+                return .Some((p, e.model.clone(), cname.clone()))
+            }
+            .None
+        },
+        .None => {
+            for p in providers_list("llm")? {
+                if p.is_active != 1i64 || !Breaker.allows(p.id) { continue }
+                if model == "" { return .Some((p.clone(), "", "")) }
+                if models_of(p).contains(model) { return .Some((p.clone(), model.clone(), "")) }
+            }
+            .None
+        },
+    }
+}
+
+struct ComboEntry { provider_id: str, model: str }
+
+fn combo_entries(c: ComboRow) -> Vec<ComboEntry> {
+    let v = jparse(std.bytes.of_str(c.models))
+    let out: Vec<ComboEntry> = []
+    for e in jitems(v) {
+        out.push(ComboEntry { provider_id: jstr_of(jget(e, "providerId")), model: jstr_of(jget(e, "model")) })
+    }
+    out
+}
+
+fn extra_headers_of(p: ProviderRow) -> Vec<(str, str)> {
+    let m = try { std.json.decode<Map<str, str>>(p.extra_headers)? } catch {
+        _ => return [],
+    }
+    m.entries()
+}
+
+// Build the upstream request. Caller decides dialect/path.
+pub fn upstream_request(move p: ProviderRow, url: str, body: [u8]) -> http.ClientRequest {
+    let r = http.ClientRequest.post(url).with_bytes_body(std.slice.to_vec(body))
+    let hdrs: Vec<(str, str)> = [("Content-Type", "application/json")]
+    let api_key = p.api_key.clone()
+    if p.auth_header == "x-api-key" {
+        hdrs.push(("x-api-key", api_key))
+    } else {
+        hdrs.push(("Authorization", "Bearer ${api_key}"))
+    }
+    if p.dialect == "anthropic" { hdrs.push(("anthropic-version", "2023-06-01")) }
+    let extra = extra_headers_of(p)
+    for (k, v) in extra { hdrs.push((k.clone(), v.clone())) }
+    let r2 = r
+    for (k, v) in hdrs {
+        let next = try { r2.clone().with_header(k, v)? } catch {
+            _ => r2.clone(),
+        }
+        r2 = next
+    }
+    r2
+}
+
+// Path on the upstream for a given client route + provider dialect.
+fn upstream_path(client_route: u32, dialect: str) -> str {
+    let chat_like = client_route == R_V1_CHAT || client_route == R_V1_MESSAGES
+    if !chat_like { return "/v1/models" }
+    if dialect == "anthropic" { "/v1/messages" } else { "/v1/chat/completions" }
+}
+
+// Join base_url and upstream_path without repeating /v1 when base_url already ends with /v1../v4.
+fn join_upstream_url(base_url: str, client_route: u32, dialect: str) -> str {
+    let base = base_url.clone()
+    while base.ends_with("/") { base = base[0u64..base.len() - 1u64].clone() }
+    let path = upstream_path(client_route, dialect)
+    let has_ver = base.ends_with("/v1") || base.ends_with("/v2") || base.ends_with("/v3") || base.ends_with("/v4")
+    if has_ver && path.starts_with("/v1/") {
+        return "${base}${path[3u64..path.len()]}"
+    }
+    "${base}${path}"
+}
+
+// ---- /v1/models ----
+@derive(std.Json)
+pub struct ModelObj { id: str, object: str = "model", owned_by: str }
+
+@derive(std.Json)
+pub struct ModelsResp { object: str = "list", data: Vec<ModelObj> }
+
+fn models_response() -> ModelsResp needs { sql.Db } fails { sql.Error } {
+    let data: Vec<ModelObj> = []
+    for p in providers_list("llm")? {
+        if p.is_active != 1i64 { continue }
+        for m in models_of(p) {
+            data.push(ModelObj { id: m.clone(), owned_by: p.name.clone() })
+        }
+    }
+    ModelsResp { data }
+}
+
+// ---- entry from server.blood ----
+pub fn gateway(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs {
+    sql.Db, std.sys.Clock, http.PipeLane, http.Client, Xlate, Breaker,
+} fails { sql.Error, http.ClientError } {
+    let rid = meta.route_id
+    let key = bearer_key(req)
+    if key == "" { return .Reply(json_err(401u16, "missing or invalid API key")) }
+    let kr = try { key_get_by_key(key)? } catch {
+        _ => return .Reply(json_err(401u16, "invalid API key")),
+    }
+    if kr is .None { return .Reply(json_err(401u16, "invalid API key")) }
+    let k = if kr is .Some(v) { v } else { return .Reply(json_err(401u16, "invalid API key")) }
+    if rid == R_V1_MODELS {
+        return .Reply(http.Response.json(200u16, models_response()?))
+    }
+    if rid == R_V1_RESPONSES {
+        return .Reply(json_err(501u16, "responses endpoint not implemented"))
+    }
+    let body = req.body_bytes()
+    if jparse(body).is_null() { return .Reply(json_err(400u16, "invalid JSON body")) }
+    let model = body_model(body)
+    let client_dialect = if rid == R_V1_MESSAGES { "anthropic" } else { "openai" }
+    let p = try { pick_provider(model)? } catch {
+        _ => return .Reply(json_err(503u16, "no provider available")),
+    }
+    if p is .None { return .Reply(json_err(404u16, "no provider for model ${model}")) }
+    let (prov, up_model, combo_name) = if p is .Some(v) { v } else { return .Reply(json_err(404u16, "no provider")) }
+    let acl = Acl.parse(k.acl)
+    if !acl_allows(acl, prov.id, combo_name, "llm") {
+        return .Reply(json_err(403u16, "key not allowed for this provider or combo"))
+    }
+    let url = join_upstream_url(prov.base_url.clone(), rid, prov.dialect.clone())
+    let stream = body_stream(body)
+    // Cross-dialect: translate the request body here; the response is translated per-flight in Xlate
+    // (server.blood pipe_chunk). Same-dialect passes bytes through; Xlate still tracks usage tokens.
+    let dir: Dir = if prov.dialect == client_dialect { .Pass } else if client_dialect == "anthropic" { .O2C } else { .C2O }
+    let up = if dir is .Pass && up_model == model {
+        upstream_request(prov.clone(), url, body)
+    } else {
+        // translated, or same dialect but combo rewrote the model: rebuild the body
+        let parsed = jparse(body)
+        if parsed.is_null() { return .Reply(json_err(400u16, "invalid JSON body")) }
+        // .O2C = openai upstream, anthropic client -> anthropic request becomes openai; .C2O the reverse
+        let translated = if dir is .O2C { claude_to_openai_request(parsed, up_model, stream) } else if dir is .C2O { openai_to_claude_request(parsed, up_model, stream) } else { jput(parsed, "model", jstr(up_model.clone())) }
+        let tbody = jencode(translated)
+        upstream_request(prov.clone(), url, std.bytes.of_str(tbody).view_of())
+    }
+    let row = UsageRow {
+        id: 0i64, timestamp: now_iso()?, provider: prov.name, model, api_key: mask_key(key), api_key_name: k.name,
+        endpoint: upstream_path(rid, prov.dialect), prompt_tokens: 0i64, completion_tokens: 0i64, cost: 0.0, status: "ok",
+    }
+    Xlate.begin(http.FlightId.new(meta.request_id).raw(), dir, stream, std.time.wall_ns() / 1_000_000_000i64, row, prov.id.clone())
+    .Pipe { upstream: up, flight: http.FlightId.new(meta.request_id) }
+}

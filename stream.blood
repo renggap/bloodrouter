@@ -1,0 +1,522 @@
+// Response translators: anthropic SSE <-> openai chunk SSE, plus non-stream bodies.
+// Ported from vansrouter open-sse/translator/response/*. Per-flight state lives in a struct the caller owns.
+// ponytail: text + thinking + tool_use + usage. server_tool_use/web_search blocks skipped. No tool-name
+// remap, no Read-arg sanitizer. Add when a client breaks on them.
+namespace bloodrouter
+
+// ---------- claude (anthropic) -> openai ----------
+
+pub struct C2OState {
+    msg_id: str,
+    model: str,
+    created: i64,
+    tool_calls: Vec<ToolCall>,
+    tool_idx: u64,
+    in_tok: i64,
+    out_tok: i64,
+    has_content: bool,
+    finish_sent: bool,
+    done: bool,
+}
+
+struct ToolCall { blk: u64, idx: u64, id: str }
+
+const NO_BLK: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+fn c2o_find(st: C2OState, blk: u64) -> ToolCall {
+    for t in st.tool_calls { if t.blk == blk { return t.clone() } }
+    ToolCall { blk: NO_BLK, idx: 0u64, id: "" }
+}
+
+pub fn c2o_new(created: i64) -> C2OState {
+    C2OState { msg_id: "", model: "", created, tool_calls: [], tool_idx: 0u64, in_tok: 0i64, out_tok: 0i64, has_content: false, finish_sent: false, done: false }
+}
+
+fn oai_chunk(st: C2OState, move delta: std.json.Value, finish: str) -> str {
+    let choice = jobj()
+    let choice = jput(choice, "index", jint(0i64))
+    let choice = jput(choice, "delta", delta)
+    let choice = if finish == "" { jput(choice, "finish_reason", .Null) } else { jput(choice, "finish_reason", jstr(finish.clone())) }
+    let ch = jobj()
+    let ch = jput(ch, "id", jstr("chatcmpl-${st.msg_id}"))
+    let ch = jput(ch, "object", jstr("chat.completion.chunk"))
+    let ch = jput(ch, "created", jint(st.created))
+    let ch = jput(ch, "model", jstr(st.model.clone()))
+    let ch = jput(ch, "choices", jarr_push(jarr(), choice))
+    let ch = if finish == "" { ch } else {
+        let u = jobj()
+        let u = jput(u, "prompt_tokens", jint(st.in_tok))
+        let u = jput(u, "completion_tokens", jint(st.out_tok))
+        let u = jput(u, "total_tokens", jint(st.in_tok + st.out_tok))
+        jput(ch, "usage", u)
+    }
+    "data: ${jencode(ch)}\n\n"
+}
+
+fn jarr_push(move a: std.json.Value, move x: std.json.Value) -> std.json.Value { jpush(a, x) }
+
+fn sse_data(move v: std.json.Value) -> str {
+    let ty = jstr_of(jget(v, "type"))
+    "event: ${ty}\ndata: ${jencode(v)}\n\n"
+}
+
+fn claude_stop_to_oai(r: str) -> str {
+    if r == "max_tokens" { return "length" }
+    if r == "tool_use" { return "tool_calls" }
+    if r == "refusal" { return "content_filter" }
+    "stop"
+}
+
+// Feed one parsed anthropic event. Returns SSE text to send to the openai client.
+pub fn c2o_step(move st: C2OState, move ev: std.json.Value) -> (C2OState, str) {
+    if st.done { return (st, "") }
+    let ty = jstr_of(jget(ev, "type"))
+    let out = ""
+    if ty == "message_start" {
+        let m = jget(ev, "message")
+        let id = jstr_of(jget(m, "id"))
+        st.msg_id = if id == "" { "msg_${st.created}" } else { id }
+        st.model = jstr_of(jget(m, "model"))
+        let u = jget(m, "usage")
+        let cr = jint_of(jget(u, "cache_read_input_tokens"))
+        let cc = jint_of(jget(u, "cache_creation_input_tokens"))
+        st.in_tok = jint_of(jget(u, "input_tokens")) + cr + cc
+        out = oai_chunk(st, jput(jobj(), "role", jstr("assistant")), "")
+    } else if ty == "content_block_start" {
+        let b = jget(ev, "content_block")
+        if jstr_of(jget(b, "type")) == "tool_use" {
+            let i = jget(ev, "index")
+            let idx = st.tool_idx
+            st.tool_idx = st.tool_idx + 1u64
+            let id = jstr_of(jget(b, "id"))
+            st.tool_calls.push(ToolCall { blk: jint_of(i).to_u64(), idx, id: id.clone() })
+            let f = jput(jput(jobj(), "name", jget(b, "name")), "arguments", jstr(""))
+            let tc = jput(jput(jput(jobj(), "index", jint(idx.to_i64())), "id", jstr(id)), "type", jstr("function"))
+            let tc = jput(tc, "function", f)
+            let delta = jput(jobj(), "tool_calls", jarr_push(jarr(), tc))
+            out = oai_chunk(st, delta, "")
+        }
+    } else if ty == "content_block_delta" {
+        let d = jget(ev, "delta")
+        let dt = jstr_of(jget(d, "type"))
+        if dt == "text_delta" {
+            let t = jstr_of(jget(d, "text"))
+            if t != "" {
+                st.has_content = true
+                out = oai_chunk(st, jput(jobj(), "content", jstr(t)), "")
+            }
+        } else if dt == "thinking_delta" {
+            let t = jstr_of(jget(d, "thinking"))
+            if t != "" { out = oai_chunk(st, jput(jobj(), "reasoning_content", jstr(t)), "") }
+        } else if dt == "input_json_delta" {
+            let pj = jstr_of(jget(d, "partial_json"))
+            let i = jint_of(jget(ev, "index")).to_u64()
+            let tc0 = c2o_find(st, i)
+            if pj != "" && tc0.blk != NO_BLK {
+                let f = jput(jobj(), "arguments", jstr(pj))
+                let tc = jput(jput(jput(jobj(), "index", jint(tc0.idx.to_i64())), "id", jstr(tc0.id)), "type", jstr("function"))
+                let tc = jput(tc, "function", f)
+                let delta = jput(jobj(), "tool_calls", jarr_push(jarr(), tc))
+                out = oai_chunk(st, delta, "")
+            }
+        }
+    } else if ty == "message_delta" {
+        let u = jget(ev, "usage")
+        if jint_of(jget(u, "output_tokens")) > 0i64 { st.out_tok = jint_of(jget(u, "output_tokens")) }
+        if jint_of(jget(u, "input_tokens")) > 0i64 { st.in_tok = jint_of(jget(u, "input_tokens")) }
+        let sr = jstr_of(jget(jget(ev, "delta"), "stop_reason"))
+        if sr != "" {
+            let sr = claude_stop_to_oai(sr)
+            out = if !st.has_content && st.tool_calls.len() == 0u64 { oai_chunk(st, jput(jobj(), "content", jstr("\n")), "") } else { "" }
+            out = "${out}${oai_chunk(st, jobj(), sr)}"
+            st.finish_sent = true
+        }
+    } else if ty == "message_stop" {
+        if !st.finish_sent {
+            let sr = if st.tool_calls.len() > 0u64 { "tool_calls" } else { "stop" }
+            out = if !st.has_content && st.tool_calls.len() == 0u64 { oai_chunk(st, jput(jobj(), "content", jstr("\n")), "") } else { "" }
+            out = "${out}${oai_chunk(st, jobj(), sr)}"
+        }
+        out = "${out}data: [DONE]\n\n"
+        st.done = true
+    } else if ty == "error" {
+        let e = jput(jput(jobj(), "error", jget(ev, "error")), "type", jstr("error"))
+        out = "data: ${jencode(e)}\n\ndata: [DONE]\n\n"
+        st.done = true
+    }
+    (st, out)
+}
+
+// ---------- openai -> claude (anthropic) ----------
+
+pub struct O2CState {
+    msg_id: str,
+    model: str,
+    started: bool,
+    next_block: u64,
+    text_idx: u64,
+    text_open: bool,
+    think_idx: u64,
+    think_open: bool,
+    tools: Vec<O2CTool>,
+    in_tok: i64,
+    out_tok: i64,
+    finish: str,
+    done: bool,
+}
+
+struct O2CTool { oai_idx: u64, id: str, name: str, block: u64, args: str }
+
+pub fn o2c_new() -> O2CState {
+    O2CState { msg_id: "", model: "", started: false, next_block: 0u64, text_idx: 0u64, text_open: false, think_idx: 0u64, think_open: false, tools: [], in_tok: 0i64, out_tok: 0i64, finish: "", done: false }
+}
+
+fn oai_stop_to_claude(r: str) -> str {
+    if r == "length" { return "max_tokens" }
+    if r == "tool_calls" { return "tool_use" }
+    if r == "content_filter" { return "refusal" }
+    "end_turn"
+}
+
+// Feed one openai chunk (choices[0]). Returns anthropic SSE text.
+pub fn o2c_step(move st: O2CState, move chunk: std.json.Value) -> (O2CState, str) {
+    if st.done { return (st, "") }
+    let out = ""
+    let u = jget(chunk, "usage")
+    if jint_of(jget(u, "prompt_tokens")) > 0i64 { st.in_tok = jint_of(jget(u, "prompt_tokens")) }
+    if jint_of(jget(u, "completion_tokens")) > 0i64 { st.out_tok = jint_of(jget(u, "completion_tokens")) }
+    let choice = jat(jget(chunk, "choices"), 0u64)
+    // usage-only trailing chunk (choices: []) after a held finish: flush message_delta/stop now
+    if choice.is_null() {
+        if st.finish == "" || st.done { return (st, "") }
+        return o2c_end(st)
+    }
+    let delta = jget(choice, "delta")
+
+    if !st.started {
+        st.started = true
+        let id = jstr_of(jget(chunk, "id"))
+        let id = if id.starts_with("chatcmpl-") { id[9u64..id.len()].clone() } else { id }
+        st.msg_id = if id.len() < 8u64 { "msg_br${id}" } else { id }
+        st.model = jstr_of(jget(chunk, "model"))
+        let m = jobj()
+        let m = jput(m, "id", jstr(st.msg_id.clone()))
+        let m = jput(m, "type", jstr("message"))
+        let m = jput(m, "role", jstr("assistant"))
+        let m = jput(m, "model", jstr(st.model.clone()))
+        let m = jput(m, "content", jarr())
+        let m = jput(m, "stop_reason", .Null)
+        let m = jput(m, "stop_sequence", .Null)
+        let m = jput(m, "usage", jput(jput(jobj(), "input_tokens", jint(0i64)), "output_tokens", jint(0i64)))
+        let ev = jput(jput(jobj(), "type", jstr("message_start")), "message", m)
+        out = "${out}${sse_data(ev)}"
+    }
+
+    let rc = jstr_of(jget(delta, "reasoning_content"))
+    if rc != "" {
+        let o2 = if st.text_open { close_block(st.text_idx) } else { "" }
+        st.text_open = false
+        out = "${out}${o2}"
+        if !st.think_open {
+            st.think_idx = st.next_block
+            st.next_block = st.next_block + 1u64
+            st.think_open = true
+            let cb = jput(jobj(), "type", jstr("thinking"))
+            let cb = jput(cb, "thinking", jstr(""))
+            out = "${out}${sse_data(block_start(st.think_idx, cb))}"
+        }
+        let d = jput(jobj(), "type", jstr("thinking_delta"))
+        let d = jput(d, "thinking", jstr(rc))
+        out = "${out}${sse_data(delta_ev(st.think_idx, d))}"
+    }
+
+    let c = jstr_of(jget(delta, "content"))
+    if c != "" {
+        let o2 = if st.think_open { close_block(st.think_idx) } else { "" }
+        st.think_open = false
+        out = "${out}${o2}"
+        if !st.text_open {
+            st.text_idx = st.next_block
+            st.next_block = st.next_block + 1u64
+            st.text_open = true
+            let cb = jput(jput(jobj(), "type", jstr("text")), "text", jstr(""))
+            out = "${out}${sse_data(block_start(st.text_idx, cb))}"
+        }
+        let d = jput(jput(jobj(), "type", jstr("text_delta")), "text", jstr(c))
+        out = "${out}${sse_data(delta_ev(st.text_idx, d))}"
+    }
+
+    for tc in jitems(jget(delta, "tool_calls")) {
+        let idx = jint_of(jget(tc, "index")).to_u64()
+        let id = jstr_of(jget(tc, "id"))
+        if id != "" && !o2c_has(st, idx) {
+            let o2 = if st.think_open { close_block(st.think_idx) } else { "" }
+            st.think_open = false
+            out = "${out}${o2}"
+            let o3 = if st.text_open { close_block(st.text_idx) } else { "" }
+            st.text_open = false
+            out = "${out}${o3}"
+            let blk = st.next_block
+            st.next_block = st.next_block + 1u64
+            let name = jstr_of(jget(jget(tc, "function"), "name"))
+            st.tools.push(O2CTool { oai_idx: idx, id: id.clone(), name: name.clone(), block: blk, args: "" })
+            let cb = jput(jput(jput(jobj(), "type", jstr("tool_use")), "id", jstr(id)), "name", jstr(name))
+            let cb = jput(cb, "input", jobj())
+            out = "${out}${sse_data(block_start(blk, cb))}"
+        }
+        let a = jstr_of(jget(jget(tc, "function"), "arguments"))
+        if a != "" {
+            let n = st.tools.len()
+            let k: u64 = 0u64
+            while k < n {
+                if st.tools[k].oai_idx == idx { st.tools[k].args = "${st.tools[k].args}${a}" }
+                k = k + 1u64
+            }
+        }
+    }
+
+    // OpenAI puts finish_reason in one chunk and usage (if requested) in a LATER chunk with empty choices.
+    // Hold the finish until usage arrives (or the stream ends: xlate calls o2c_step with a usage-only chunk).
+    let fin = jstr_of(jget(choice, "finish_reason"))
+    let has_usage = jint_of(jget(u, "prompt_tokens")) > 0i64 || jint_of(jget(u, "completion_tokens")) > 0i64
+    if fin != "" && st.finish == "" {
+        st.finish = fin
+        let o2 = if st.think_open { close_block(st.think_idx) } else { "" }
+        st.think_open = false
+        out = "${out}${o2}"
+        let o3 = if st.text_open { close_block(st.text_idx) } else { "" }
+        st.text_open = false
+        out = "${out}${o3}"
+        let tools = st.tools.clone()
+        st.tools = []
+        for t in move tools {
+            if t.args != "" {
+                let d = jput(jput(jobj(), "type", jstr("input_json_delta")), "partial_json", jstr(t.args.clone()))
+                out = "${out}${sse_data(delta_ev(t.block, d))}"
+            }
+            out = "${out}${close_block(t.block)}"
+        }
+    }
+    if st.finish != "" && has_usage {
+        let usage = jput(jput(jobj(), "input_tokens", jint(st.in_tok)), "output_tokens", jint(st.out_tok))
+        let ev = jput(jput(jobj(), "type", jstr("message_delta")), "delta", jput(jobj(), "stop_reason", jstr(oai_stop_to_claude(st.finish))))
+        let ev = jput(ev, "usage", usage)
+        out = "${out}${sse_data(ev)}${sse_data(jput(jobj(), "type", jstr("message_stop")))}"
+        st.done = true
+    }
+    (st, out)
+}
+
+// Signal "stream ended, flush held finish with whatever usage we have".
+pub fn o2c_end(move st: O2CState) -> (O2CState, str) {
+    if st.done || st.finish == "" { return (st, "") }
+    let usage = jput(jput(jobj(), "input_tokens", jint(st.in_tok)), "output_tokens", jint(st.out_tok))
+    let ev = jput(jput(jobj(), "type", jstr("message_delta")), "delta", jput(jobj(), "stop_reason", jstr(oai_stop_to_claude(st.finish))))
+    let ev = jput(ev, "usage", usage)
+    let st = O2CState { done: true, ..st }
+    (st, "${sse_data(ev)}${sse_data(jput(jobj(), "type", jstr("message_stop")))}")
+}
+
+fn o2c_has(st: O2CState, idx: u64) -> bool {
+    for t in st.tools { if t.oai_idx == idx { return true } }
+    false
+}
+
+fn block_start(idx: u64, move cb: std.json.Value) -> std.json.Value {
+    let ev = jput(jobj(), "type", jstr("content_block_start"))
+    let ev = jput(ev, "index", jint(idx.to_i64()))
+    jput(ev, "content_block", cb)
+}
+fn delta_ev(idx: u64, move d: std.json.Value) -> std.json.Value {
+    let ev = jput(jobj(), "type", jstr("content_block_delta"))
+    let ev = jput(ev, "index", jint(idx.to_i64()))
+    jput(ev, "delta", d)
+}
+fn close_block(idx: u64) -> str {
+    let ev = jput(jput(jobj(), "type", jstr("content_block_stop")), "index", jint(idx.to_i64()))
+    sse_data(ev)
+}
+
+// ---------- non-stream ----------
+
+// anthropic message body -> openai chat.completion
+pub fn claude_to_openai_response(move body: std.json.Value, created: i64) -> std.json.Value {
+    let text: Vec<str> = []
+    let reasoning: Vec<str> = []
+    let tcs: Vec<std.json.Value> = []
+    let n = jitems(jget(body, "content")).len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = jat(jget(body, "content"), i)
+        let bt = jstr_of(jget(b, "type"))
+        if bt == "text" { text.push(jstr_of(jget(b, "text"))) }
+        if bt == "thinking" { reasoning.push(jstr_of(jget(b, "thinking"))) }
+        if bt == "tool_use" {
+            let f = jput(jput(jobj(), "name", jget(b, "name")), "arguments", jstr(jencode(jget(b, "input"))))
+            let tc = jput(jput(jput(jobj(), "id", jget(b, "id")), "type", jstr("function")), "function", f)
+            tcs.push(tc)
+        }
+        i = i + 1u64
+    }
+    let msg = jput(jobj(), "role", jstr("assistant"))
+    let msg = jput(msg, "content", if text.len() == 0u64 { .Null } else { jstr(join_str("", text)) })
+    let msg = if reasoning.len() == 0u64 { msg } else { jput(msg, "reasoning_content", jstr(join_str("", reasoning))) }
+    let msg = if tcs.len() == 0u64 { msg } else { jput(msg, "tool_calls", vec_to_arr(tcs)) }
+    let u = jget(body, "usage")
+    let pin = jint_of(jget(u, "input_tokens"))
+    let pout = jint_of(jget(u, "output_tokens"))
+    let usage = jobj()
+    let usage = jput(usage, "prompt_tokens", jint(pin))
+    let usage = jput(usage, "completion_tokens", jint(pout))
+    let usage = jput(usage, "total_tokens", jint(pin + pout))
+    let ch = jput(jput(jobj(), "index", jint(0i64)), "message", msg)
+    let ch = jput(ch, "finish_reason", jstr(claude_stop_to_oai(jstr_of(jget(body, "stop_reason")))))
+    let root = jobj()
+    let root = jput(root, "id", jstr(jstr_of(jget(body, "id"))))
+    let root = jput(root, "object", jstr("chat.completion"))
+    let root = jput(root, "created", jint(created))
+    let root = jput(root, "model", jstr(jstr_of(jget(body, "model"))))
+    let root = jput(root, "choices", jarr_push(jarr(), ch))
+    jput(root, "usage", usage)
+}
+
+// openai chat.completion -> anthropic message body
+pub fn openai_to_claude_response(move body: std.json.Value, _created: i64) -> std.json.Value {
+    let msg = jget(jat(jget(body, "choices"), 0u64), "message")
+    let content: Vec<std.json.Value> = []
+    let rc = jstr_of(jget(msg, "reasoning_content"))
+    if rc != "" { content.push(jput(jobj(), "thinking", jstr(rc))) }
+    let c = jstr_of(jget(msg, "content"))
+    if c != "" {
+        let b = jput(jobj(), "type", jstr("text"))
+        content.push(jput(b, "text", jstr(c)))
+    }
+    for tc in jitems(jget(msg, "tool_calls")) {
+        let args = jparse(std.bytes.of_str(jstr_of(jget(jget(tc, "function"), "arguments"))))
+        let b = jput(jobj(), "type", jstr("tool_use"))
+        let b = jput(b, "id", jstr(jstr_of(jget(tc, "id"))))
+        let b = jput(b, "name", jstr(jstr_of(jget(jget(tc, "function"), "name"))))
+        let b = jput(b, "input", if args.is_object() { args } else { jobj() })
+        content.push(b)
+    }
+    let u = jget(body, "usage")
+    let pin = jint_of(jget(u, "prompt_tokens"))
+    let pout = jint_of(jget(u, "completion_tokens"))
+    let usage = jput(jput(jobj(), "input_tokens", jint(pin)), "output_tokens", jint(pout))
+    let root = jobj()
+    let root = jput(root, "id", jstr(jstr_of(jget(body, "id"))))
+    let root = jput(root, "type", jstr("message"))
+    let root = jput(root, "role", jstr("assistant"))
+    let root = jput(root, "model", jstr(jstr_of(jget(body, "model"))))
+    let root = jput(root, "content", vec_to_arr(content))
+    let root = jput(root, "stop_reason", jstr(oai_stop_to_claude(jstr_of(jget(jat(jget(body, "choices"), 0u64), "finish_reason")))))
+    let root = jput(root, "stop_sequence", .Null)
+    jput(root, "usage", usage)
+}
+
+// ---------- sse framing helpers ----------
+
+// Split raw SSE text into complete events. Returns (data payloads of complete events, leftover text).
+// An event is complete when a blank line follows it. `event:`/comment lines are ignored.
+pub fn sse_data_lines(move text: str) -> (Vec<str>, str) {
+    let parts = std.text.split(text, "\n\n")
+    let n = parts.len()
+    if n <= 1u64 { return ([], text) }
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        for line in std.text.lines(parts[i]) {
+            let l = line.trim()
+            if l.starts_with("data:") { out.push(std.text.trim(l[5u64..l.len()])) }
+        }
+        i = i + 1u64
+    }
+    (out, parts[n - 1u64].clone())
+}
+
+fn has(acc: str, needle: str) needs { std.test.Asserts } {
+    if !acc.contains(needle) { std.test.fail_msg("missing [${needle}] in:\n${acc}") }
+}
+
+fn run_c2o(lines: [str]) -> str {
+    let n = lines.len()
+    loop (i: u64 = 0u64, st: C2OState = c2o_new(100i64), acc: str = "") {
+        if i >= n { break acc }
+        let (st2, txt) = c2o_step(st, jparse(std.bytes.of_str(lines[i])))
+        continue(i + 1u64, st2, "${acc}${txt}")
+    }
+}
+
+fn run_o2c(lines: [str]) -> str {
+    let n = lines.len()
+    loop (i: u64 = 0u64, st: O2CState = o2c_new(), acc: str = "") {
+        if i >= n { break acc }
+        let (st2, txt) = o2c_step(st, jparse(std.bytes.of_str(lines[i])))
+        continue(i + 1u64, st2, "${acc}${txt}")
+    }
+}
+
+test "claude -> openai stream" {
+    let acc = run_c2o(["{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-x\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}", "{\"type\":\"content_block_stop\",\"index\":0}", "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"Read\",\"input\":{}}}", "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"p\\\":\"}}", "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"1}\"}}", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":7}}", "{\"type\":\"message_stop\"}"])
+    has(acc, "\"id\":\"chatcmpl-msg_1\"")
+    has(acc, "\"role\":\"assistant\"")
+    has(acc, "\"content\":\"Hel\"")
+    has(acc, "\"content\":\"lo\"")
+    has(acc, "\"tool_calls\":[{\"index\":0,\"id\":\"tu1\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"\"}}]")
+    has(acc, "\"arguments\":\"{\\\"p\\\":\"}")
+    has(acc, "\"arguments\":\"1}\"")
+    has(acc, "\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":7,\"total_tokens\":17}")
+    has(acc, "data: [DONE]\n\n")
+}
+
+test "openai -> claude stream" {
+    let acc = run_o2c(["{\"id\":\"chatcmpl-abc12345\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}", "{\"id\":\"chatcmpl-abc12345\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"th\"},\"finish_reason\":null}]}", "{\"id\":\"chatcmpl-abc12345\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}", "{\"id\":\"chatcmpl-abc12345\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}", "{\"id\":\"chatcmpl-abc12345\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"p\\\":1}\"}}]},\"finish_reason\":null}]}", "{\"id\":\"chatcmpl-abc12345\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}", "{\"id\":\"chatcmpl-abc12345\",\"model\":\"gpt-x\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}"])
+    has(acc, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"abc12345\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"gpt-x\"")
+    has(acc, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}")
+    has(acc, "\"type\":\"thinking_delta\",\"thinking\":\"th\"")
+    has(acc, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}")
+    has(acc, "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+    has(acc, "\"type\":\"text_delta\",\"text\":\"Hi\"")
+    has(acc, "\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"Read\",\"input\":{}}")
+    has(acc, "\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"p\\\":1}\"}")
+    has(acc, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}")
+    has(acc, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+}
+
+test "non-stream responses" {
+    let a = jparse(std.bytes.of_str("{\"id\":\"msg_9\",\"model\":\"claude-x\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"yo\"}],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}"))
+    let o = claude_to_openai_response(a, 100i64)
+    let s = jencode(o)
+    assert s.contains("\"id\":\"msg_9\",\"object\":\"chat.completion\",\"created\":100")
+    assert s.contains("\"message\":{\"role\":\"assistant\",\"content\":\"yo\"}")
+    assert s.contains("\"finish_reason\":\"stop\"")
+    assert s.contains("\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}")
+
+    let b = jparse(std.bytes.of_str("{\"id\":\"chatcmpl-xyz\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"yo\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"F\",\"arguments\":\"{\\\"a\\\":2}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":6}}"))
+    let c = openai_to_claude_response(b, 100i64)
+    let s = jencode(c)
+    assert s.contains("\"id\":\"chatcmpl-xyz\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"gpt-x\"")
+    assert s.contains("{\"type\":\"text\",\"text\":\"yo\"},{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"F\",\"input\":{\"a\":2}}")
+    assert s.contains("\"stop_reason\":\"tool_use\"")
+    assert s.contains("\"usage\":{\"input_tokens\":4,\"output_tokens\":6}")
+}
+
+test "sse data lines" {
+    let (lines, rest) = sse_data_lines("event: ping\ndata: {\"a\":1}\n\ndata: x\n\n")
+    assert lines.len() == 2u64
+    assert lines[0u64] == "{\"a\":1}"
+    assert lines[1u64] == "x"
+    assert rest == ""
+    let (l2, r2) = sse_data_lines("data: {\"partial")
+    assert l2.len() == 0u64
+    assert r2 == "data: {\"partial"
+}
+
+test "o2c usage after finish in same chunk" {
+    let (st, o1) = o2c_step(O2CState { msg_id: "", model: "", started: false, next_block: 0u64, text_idx: 0u64, text_open: false, think_idx: 0u64, think_open: false, tools: [], in_tok: 0i64, out_tok: 0i64, finish: "", done: false }, jparse(std.bytes.of_str("{\"id\":\"chatcmpl-abcdefgh\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}")))
+    assert o1.contains("message_start")
+    let (st, o2) = o2c_step(st, jparse(std.bytes.of_str("{\"id\":\"chatcmpl-abcdefgh\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}")))
+    assert !o2.contains("message_stop")
+    let (st, o3) = o2c_step(st, jparse(std.bytes.of_str("{\"id\":\"chatcmpl-abcdefgh\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}")))
+    assert o3.contains("\"input_tokens\":3,\"output_tokens\":4")
+}

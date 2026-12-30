@@ -1,0 +1,220 @@
+// Dashboard auth: argon2id password hash, signed session token, login limiter, API keys + ACL.
+namespace bloodrouter
+
+const PW_MEM_KIB: u32 = 65536u32   // 64 MiB
+const PW_ITERS: u32 = 3u32
+const PW_PAR: u32 = 1u32
+const PW_LEN: u64 = 32u64
+const SESSION_HOURS: i64 = 72i64
+
+// ---- hex (no std base64 on 0.0.26; hex is enough for salt/tag/secret storage) ----
+pub fn hex(move b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for c in move b {
+        out.push(digits.byte((c >> 4u8).to_u64()))
+        out.push(digits.byte((c & 0x0fu8).to_u64()))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn unhex(s: str) -> Option<Vec<u8>> {
+    if s.len() % 2u64 != 0u64 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        let hi = hex_val(s.byte(i)) ?? return .None
+        let lo = hex_val(s.byte(i + 1u64)) ?? return .None
+        out.push((hi << 4u8) | lo)
+        i = i + 2u64
+    }
+    .Some(move out)
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    if c >= 0x30u8 && c <= 0x39u8 { return .Some(c - 0x30u8) }
+    if c >= 0x61u8 && c <= 0x66u8 { return .Some(c - 0x57u8) }
+    if c >= 0x41u8 && c <= 0x46u8 { return .Some(c - 0x37u8) }
+    .None
+}
+
+// Mask an API key for logs and API responses without revealing the full secret.
+pub fn mask_key(k: str) -> str {
+    if k.len() == 0u64 { return "" }
+    if k.len() <= 8u64 { return "****" }
+    "${k[0u64..4u64]}...${k[k.len() - 4u64..k.len()]}"
+}
+
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    hex(std.sys.Random.bytes(n)?.view_of())
+}
+
+// ---- password ----
+// Stored: "argon2id$m$t$p$salt_hex$tag_hex". Verify = recompute + constant-time compare.
+pub fn hash_password(pw: str) -> str needs { std.sys.Random } fails { std.crypto.Argon2Error, std.os.Errno } {
+    let salt = std.sys.Random.bytes(16u64)?
+    let tag = std.crypto.argon2id(std.bytes.of_str(pw), salt, PW_MEM_KIB, PW_ITERS, PW_PAR, PW_LEN)?
+    // NB: `$$` in a string literal is an escaped dollar, so "$${x}" does NOT interpolate. Use concat.
+    let sep = "$"
+    let sh = hex(salt.view_of())
+    let th = hex(tag.view_of())
+    "argon2id${sep}${PW_MEM_KIB}${sep}${PW_ITERS}${sep}${PW_PAR}${sep}${sh}${sep}${th}"
+}
+
+pub fn verify_password(pw: str, stored: str) -> bool {
+    let parts = stored.split("$")
+    if parts.len() != 6u64 { return false }
+    if parts[0] != "argon2id" { return false }
+    let m = std.num.parse_u32(parts[1]) ?? return false
+    let t = std.num.parse_u32(parts[2]) ?? return false
+    let p = std.num.parse_u32(parts[3]) ?? return false
+    let salt = unhex(parts[4]) ?? return false
+    let want = unhex(parts[5]) ?? return false
+    if want.len() == 0u64 { return false }
+    let got = std.crypto.argon2id(std.bytes.of_str(pw), salt, m, t, p, want.len()) catch {
+        _ => return false
+    }
+    if got.len() != want.len() { return false }
+    std.crypto.ct_eq(got, want.view_of())
+}
+
+// ---- session token ----
+// token = "<exp_unix_hex>.<hmac_sha256(secret, exp_hex)_hex>". Secret = 32 random bytes, persisted in kv.
+pub fn make_token(secret: str, now_s: i64) -> str {
+    let exp_hex = hex(std.bytes.of_str("${now_s + SESSION_HOURS * 3600i64}").view_of())
+    let mac: [u8] = std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(exp_hex))
+    "${exp_hex}.${hex(move mac)}"
+}
+
+pub fn verify_token(secret: str, token: str, now_s: i64) -> bool {
+    let parts = token.split(".")
+    if parts.len() != 2u64 { return false }
+    let exp_b = unhex(parts[0]) ?? return false
+    let exp = std.num.parse_i64(std.text.from_utf8_lossy(exp_b)) ?? return false
+    if exp < now_s { return false }
+    let got = unhex(parts[1]) ?? return false
+    std.crypto.hmac_sha256_verify(std.bytes.of_str(secret), std.bytes.of_str(parts[0]), got)
+}
+
+pub fn new_secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    random_hex(32u64)?
+}
+
+// ---- login limiter (in-memory, per IP) ----
+// ponytail: process-local map; one binary, state lost on restart is acceptable.
+pub struct Limiter {
+    fails: Map<str, i64>
+    locked_until: Map<str, i64>
+}
+
+pub fn Limiter.new() -> Limiter {
+    .{ fails: Map.new<str, i64>(), locked_until: Map.new<str, i64>() }
+}
+
+fn map_get(l: Map<str, i64>, ip: str) -> i64 {
+    try { l.get(ip)? } catch {
+        std.NotFound { .. } => 0i64,
+    }
+}
+
+pub fn Limiter.check(mut l: Limiter, ip: str, now_s: i64) -> bool {
+    let until = map_get(l.locked_until, ip)
+    if until > 0i64 {
+        if now_s < until { return false }
+        let _ = l.locked_until.remove(ip)
+        let _ = l.fails.remove(ip)
+    }
+    true
+}
+
+// Returns seconds remaining if this failure locked the IP, else 0.
+pub fn Limiter.fail(mut l: Limiter, ip: str, now_s: i64) -> i64 {
+    let n = map_get(l.fails, ip) + 1i64
+    l.fails.insert(ip.clone(), move n)
+    if n >= 5i64 {
+        let until = now_s + 900i64
+        l.locked_until.insert(ip.clone(), move until)
+        return 900i64
+    }
+    0i64
+}
+
+pub fn Limiter.success(mut l: Limiter, ip: str) {
+    let _ = l.fails.remove(ip)
+    let _ = l.locked_until.remove(ip)
+}
+
+// ---- API keys ----
+pub fn new_api_key() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let r = random_hex(24u64)?
+    "br-${r}"
+}
+
+pub fn new_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    random_hex(12u64)?
+}
+
+// ACL JSON: {"providers":[ids], "combos":[names], "kinds":["llm",...]}. Empty = allow all.
+@derive(std.Json)
+pub struct Acl {
+    providers: Vec<str>
+    combos: Vec<str>
+    kinds: Vec<str>
+}
+
+pub fn Acl.parse(json: str) -> Acl {
+    try { std.json.decode<Acl>(json)? } catch {
+        _ => .{ providers: [], combos: [], kinds: [] },
+    }
+}
+
+pub fn acl_allows(acl: Acl, provider_id: str, combo_name: str, kind: str) -> bool {
+    if acl.kinds.len() > 0u64 && !acl.kinds.contains(kind) { return false }
+    if acl.providers.len() > 0u64 && !acl.providers.contains(provider_id) { return false }
+    if combo_name != "" && acl.combos.len() > 0u64 && !acl.combos.contains(combo_name) { return false }
+    true
+}
+
+test "argon2id roundtrip + wrong pw" {
+    provide { std.sys.Host } {
+        let stored = hash_password("hunter2") catch {
+            _ => return
+        }
+        assert stored.starts_with("argon2id$65536$3$1$")
+        assert stored.len() == 116u64
+        assert verify_password("hunter2", stored)
+        assert !verify_password("hunter3", stored)
+        assert !verify_password("x", "garbage")
+    }
+}
+
+test "token roundtrip + tamper + expiry" {
+    let secret = "abc123"
+    let tok = make_token(secret, 1000i64)
+    assert verify_token(secret, tok, 1000i64)
+    assert !verify_token(secret, tok, 1000i64 + SESSION_HOURS * 3600i64 + 1i64)
+    assert !verify_token("other", tok, 1000i64)
+    assert !verify_token(secret, "${tok}x", 1000i64)
+}
+
+test "limiter locks after 5 fails" {
+    let l = Limiter.new()
+    let i = 0i64
+    while i < 4i64 {
+        assert Limiter.check(mut l, "1.1.1.1", i)
+        assert Limiter.fail(mut l, "1.1.1.1", i) == 0i64
+        i = i + 1i64
+    }
+    assert Limiter.fail(mut l, "1.1.1.1", 10i64) == 900i64
+    assert !Limiter.check(mut l, "1.1.1.1", 11i64)
+    assert Limiter.check(mut l, "1.1.1.1", 1000i64)
+    assert Limiter.check(mut l, "2.2.2.2", 11i64)
+}
+
+test "hex roundtrip" {
+    let b: [u8] = [0x00u8, 0x0fu8, 0xa5u8, 0xffu8]
+    let h = hex(move b)
+    assert h == "000fa5ff"
+    let back = unhex(h) ?? return
+    assert back.len() == 4u64 && back[2u64] == 0xa5u8
+}

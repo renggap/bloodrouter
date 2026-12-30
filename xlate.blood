@@ -1,0 +1,324 @@
+// Per-flight translation state for cross-dialect piping. Keyed by FlightId raw (= meta.request_id).
+// ponytail: in-memory Map in a Mutex; single process, no eviction beyond on_close. If flights leak
+// (client vanish without on_close), add a sweep on Ticker.
+namespace bloodrouter
+
+// dir: "pass" = same dialect (count tokens only), "o2c" = openai upstream -> anthropic client, "c2o" = anthropic upstream -> openai client.
+pub enum Dir { Pass, O2C, C2O }
+
+pub struct Flight {
+    dir: Dir,
+    stream: bool,
+    c2o: C2OState,
+    o2c: O2CState,
+    pending: str,
+    body: Vec<u8>,
+    out: Vec<u8>,
+    row: UsageRow,
+    pub status: u16,
+    pub brk: str,   // breaker key = provider id
+}
+
+pub shareable service Xlate {
+    fn begin(flight: u64, move dir: Dir, stream: bool, created: i64, move row: UsageRow, brk: str)
+    fn has(flight: u64) -> bool
+    fn is_stream(flight: u64) -> bool
+    fn set_status(flight: u64, status: u16)
+    // Feed upstream bytes; returns bytes to send to client now.
+    fn chunk(flight: u64, data: [u8], done: bool) -> Vec<u8>
+    // Remove and return the flight's (usage row with tokens + status filled in, breaker key, http status) for logging.
+    fn finish(flight: u64) -> Option<(UsageRow, str, u16)>
+}
+
+pub layer Xlate.Live(move st: std.sync.Mutex<std.Map<u64, Flight>>): Xlate {
+    fn begin(flight: u64, move dir: Dir, stream: bool, created: i64, move row: UsageRow, brk: str) {
+        st.with { mut m =>
+            m.insert(flight, Flight { dir, stream, c2o: c2o_new(created), o2c: o2c_new(), pending: "", body: [], out: [], row, status: 0u16, brk: brk.clone() })
+        }
+    }
+    fn has(flight: u64) -> bool {
+        st.with { m => m.contains(flight) }
+    }
+    fn is_stream(flight: u64) -> bool {
+        st.with { m =>
+            match m.get_view(flight) { .Some(f) => f.stream, .None => false }
+        }
+    }
+    fn set_status(flight: u64, status: u16) {
+        st.with { mut m =>
+            match m.get_view(flight) { .Some(_) => (), .None => return }
+            let f = match m.get_cloned(flight) { .Some(v) => v, .None => return }
+            let f = Flight { status, ..f }
+            m.insert(flight, f)
+        }
+    }
+    fn chunk(flight: u64, data: [u8], done: bool) -> Vec<u8> {
+        st.with { mut m =>
+            if !m.contains(flight) { return std.slice.to_vec(data) }
+            xlate_chunk(mut m, flight, data, done)
+        }
+    }
+    fn finish(flight: u64) -> Option<(UsageRow, str, u16)> {
+        st.with { mut m =>
+            match m.remove(flight) {
+                .None => .None,
+                .Some(f) => {
+                    let (pt, ct) = xlate_tokens(f.clone())
+                    .Some((UsageRow { prompt_tokens: pt, completion_tokens: ct, status: status_str(f.status), ..move f.row }, f.brk, f.status))
+                },
+            }
+        }
+    }
+}
+
+fn status_str(st: u16) -> str {
+    if st == 0u16 || st < 400u16 { "ok" } else { "upstream ${st}" }
+}
+
+// Tokens known to the state machines (cross-dialect) or scraped from `usage` (passthrough).
+fn xlate_tokens(f: Flight) -> (i64, i64) {
+    if f.dir is .O2C { return (f.o2c.in_tok, f.o2c.out_tok) }
+    if f.dir is .C2O { return (f.c2o.in_tok, f.c2o.out_tok) }
+    // passthrough: non-stream body, or the last SSE data line that carries usage
+    let u = if f.stream { pass_stream_usage(f.pending) } else { jget(jparse(f.body.view_of()), "usage") }
+    let pin = jint_of(jget(u, "prompt_tokens"))
+    let pout = jint_of(jget(u, "completion_tokens"))
+    let cin = jint_of(jget(u, "input_tokens"))
+    let cout = jint_of(jget(u, "output_tokens"))
+    (pin + cin, pout + cout)
+}
+
+// Last `data:` line carrying a usage object in the kept SSE tail.
+fn pass_stream_usage(text: str) -> std.json.Value {
+    let u: std.json.Value = .Null
+    for line in std.text.lines(text) {
+        let l = line.trim()
+        if !l.starts_with("data:") { continue }
+        let v = jparse(std.bytes.of_str(std.text.trim(l[5u64..l.len()])))
+        if !jget(v, "usage").is_null() { u = jget(v, "usage") }
+    }
+    u
+}
+
+// Body of chunk() once we know the flight exists (take, transform, put back).
+fn xlate_chunk(mut m: std.Map<u64, Flight>, flight: u64, data: [u8], done: bool) -> Vec<u8> {
+    let f = match m.get_cloned(flight) { .Some(v) => v, .None => return std.slice.to_vec(data) }
+    // Upstream error bodies (>= 400) pass through verbatim in the upstream dialect.
+    let f = if f.status >= 400u16 {
+        Flight { out: std.slice.to_vec(data), ..f }
+    } else {
+        match f.dir {
+            .Pass => xlate_pass(f, data),
+            .O2C | .C2O => if f.stream { xlate_stream(f, data, done) } else { xlate_body(f, data, done) },
+        }
+    }
+    let out = std.slice.to_vec(f.out.view_of())
+    // keep the flight until finish() so the usage row survives; body growth is bounded by upstream response size
+    m.insert(flight, f)
+    out
+}
+
+fn push_all(move v: Vec<u8>, bytes: [u8]) -> Vec<u8> {
+    v.push_bytes(bytes)
+    v
+}
+
+// Same dialect: bytes pass through; we only remember the body (non-stream) or recent SSE text to scrape usage.
+fn xlate_pass(move f: Flight, data: [u8]) -> Flight {
+    let f = Flight { out: std.slice.to_vec(data), ..move f }
+    if !f.stream {
+        let body = push_all(move f.body, data)
+        return Flight { body, ..f }
+    }
+    // stream: keep only the tail (last ~8 KB, aligned to a UTF-8 char boundary) so the final usage chunk is in memory at the end
+    let text = std.text.from_utf8_lossy(data)
+    let tail = "${f.pending}${text}"
+    let tail = if tail.len() > 8192u64 {
+        let start = tail.len() - 8192u64
+        while start < tail.len() && (tail.byte(start) & 0xC0u8) == 0x80u8 {
+            start = start + 1u64
+        }
+        tail[start..tail.len()].clone()
+    } else { tail }
+    Flight { pending: tail, ..f }
+}
+
+// xlate_stream/xlate_body take the flight by value, fill `out`, return it.
+
+
+// Streaming: line-buffer SSE, feed each complete `data:` line to the state machine, emit translated SSE.
+fn xlate_stream(move f: Flight, data: [u8], done: bool) -> Flight {
+    let text = std.text.from_utf8_lossy(data)
+    let buf = "${f.pending}${text}"
+    let (lines, rest) = sse_data_lines(buf)
+    let f = Flight { pending: rest, ..move f }
+    let dir = f.dir.clone()
+    let (o2c, c2o, out) = loop (i: u64 = 0u64, o2c: O2CState = f.o2c.clone(), c2o: C2OState = f.c2o.clone(), out: str = "") {
+        if i >= lines.len() { break (o2c, c2o, out) }
+        let line = lines[i].clone()
+        if line == "[DONE]" { continue(i + 1u64, o2c, c2o, out) }
+        let ev = jparse(std.bytes.of_str(line))
+        if ev.is_null() { continue(i + 1u64, o2c, c2o, out) }
+        if dir is .O2C {
+            let (st2, txt) = o2c_step(o2c, ev)
+            continue(i + 1u64, st2, c2o, "${out}${txt}")
+        }
+        let (st2, txt) = c2o_step(c2o, ev)
+        continue(i + 1u64, o2c, st2, "${out}${txt}")
+    }
+    let f = Flight { o2c, c2o, ..move f }
+    // Upstream ended without a terminal event: close the client stream anyway.
+    let out = if done && f.pending != "" { "${out}${xlate_flush(f)}" } else { out }
+    let out = if done && f.dir is .O2C { "${out}${o2c_finish(f.o2c.clone())}" } else { out }
+    let out = if done && f.dir is .C2O && !f.c2o.done { "${out}${c2o_finish(f.c2o.clone())}" } else { out }
+    Flight { out: std.bytes.of_str(out), ..f }
+}
+
+// Last unterminated line at stream end.
+fn xlate_flush(f: Flight) -> str {
+    let line = f.pending.trim()
+    if !line.starts_with("data:") { return "" }
+    let payload = std.text.trim(line[5u64..line.len()])
+    let ev = jparse(std.bytes.of_str(payload))
+    if ev.is_null() { return "" }
+    if f.dir is .O2C {
+        let (_, txt) = o2c_step(f.o2c.clone(), ev)
+        txt
+    } else {
+        let (_, txt) = c2o_step(f.c2o.clone(), ev)
+        txt
+    }
+}
+
+fn c2o_finish(st: C2OState) -> str {
+    let (_, txt) = c2o_step(st.clone(), jput(jobj(), "type", jstr("message_stop")))
+    txt
+}
+
+// Stream ended. If no finish_reason was ever seen, synthesize "stop"; otherwise flush the held finish.
+fn o2c_finish(move st: O2CState) -> str {
+    if st.done { return "" }
+    if st.finish == "" {
+        let choice = jput(jput(jobj(), "index", jint(0i64)), "delta", jobj())
+        let choice = jput(choice, "finish_reason", jstr("stop"))
+        let chunk = jput(jobj(), "choices", jarr_push(jarr(), choice))
+        let (st2, txt) = o2c_step(st, chunk)
+        let (_, txt2) = o2c_end(st2)
+        return "${txt}${txt2}"
+    }
+    let (_, txt) = o2c_end(st)
+    txt
+}
+
+// Non-stream: buffer whole body, translate once at done.
+fn xlate_body(move f: Flight, data: [u8], done: bool) -> Flight {
+    f.body.push_bytes(data)
+    if !done { return f }
+    let v = jparse(f.body.view_of())
+    let created = f.c2o.created
+    let out = if v.is_null() { jstr(std.text.from_utf8_lossy(f.body.view_of())) } else if f.dir is .O2C { openai_to_claude_response(v, created) } else { claude_to_openai_response(v, created) }
+    Flight { out: std.bytes.of_str(jencode(out)), ..f }
+}
+
+fn got(move o: Option<(UsageRow, str, u16)>) -> (UsageRow, str, u16) needs { std.test.Asserts } {
+    match o { .Some(r) => r, .None => { std.test.fail_msg("no row"); (row(), "", 0u16) } }
+}
+
+fn row() -> UsageRow {
+    UsageRow { id: 0i64, timestamp: "", provider: "p", model: "m", api_key: "k", api_key_name: "n", endpoint: "/v1/x", prompt_tokens: 0i64, completion_tokens: 0i64, cost: 0.0, status: "ok" }
+}
+
+test "xlate passthrough counts tokens" {
+    let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
+    provide { Xlate.Live(move st) } {
+        Xlate.begin(7u64, .Pass, false, 100i64, row(), "prov")
+        let out = Xlate.chunk(7u64, std.bytes.of_str("{\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2}}"), true)
+        assert std.text.from_utf8_lossy(out.view_of()).contains("prompt_tokens")
+        Xlate.set_status(7u64, 200u16)
+        let (r, _, st) = got(Xlate.finish(7u64))
+        assert st == 200u16
+        assert r.prompt_tokens == 11i64
+        assert r.completion_tokens == 2i64
+        assert r.status == "ok"
+        Xlate.begin(8u64, .Pass, true, 100i64, row(), "prov")
+        let a = Xlate.chunk(8u64, std.bytes.of_str("data: {\"choices\":[]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"), true)
+        assert std.text.from_utf8_lossy(a.view_of()).contains("[DONE]")
+        Xlate.set_status(8u64, 502u16)
+        let (r, _, _) = got(Xlate.finish(8u64))
+        assert r.prompt_tokens == 3i64
+        assert r.completion_tokens == 4i64
+        assert r.status == "upstream 502"
+    }
+}
+
+test "xlate stream anthropic client" {
+    let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
+    provide { Xlate.Live(move st) } {
+        Xlate.begin(1u64, .O2C, true, 100i64, row(), "prov")
+        assert Xlate.has(1u64)
+        let out = Xlate.chunk(1u64, std.bytes.of_str("data: {\"auth\":\"x\"}\n\ndata: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"), true)
+        let s = std.text.from_utf8_lossy(out.view_of())
+        assert s.contains("event: message_start")
+        assert s.contains("\"type\":\"text_delta\",\"text\":\"Hi\"")
+        assert s.contains("\"stop_reason\":\"end_turn\"")
+        assert s.ends_with("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+        assert s.contains("\"usage\":{\"input_tokens\":3,\"output_tokens\":4}")
+        let (r, _, _) = got(Xlate.finish(1u64))
+        assert r.prompt_tokens == 3i64 && r.completion_tokens == 4i64
+        assert !Xlate.has(1u64)
+    }
+}
+
+test "xlate o2c split across network chunks" {
+    let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
+    provide { Xlate.Live(move st) } {
+        Xlate.begin(4u64, .O2C, true, 100i64, row(), "prov")
+        Xlate.set_status(4u64, 200u16)
+        let a = Xlate.chunk(4u64, std.bytes.of_str("data: {\"auth\":\"x\"}\n\n"), false)
+        let a = Xlate.chunk(4u64, std.bytes.of_str("data: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \"},\"finish_reason\":null}]}\n\n"), false)
+        assert std.text.from_utf8_lossy(a.view_of()).contains("message_start")
+        let b = Xlate.chunk(4u64, std.bytes.of_str("data: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"), true)
+        let s = std.text.from_utf8_lossy(b.view_of())
+        if !s.contains("\"usage\":{\"input_tokens\":3,\"output_tokens\":4}") { std.test.fail_msg("E: ${s}") }
+        let (r, _, _) = got(Xlate.finish(4u64))
+        if r.prompt_tokens != 3i64 { std.test.fail_msg("F: ${r.prompt_tokens}") }
+    }
+}
+
+test "xlate chunk split across network chunks" {
+    let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
+    provide { Xlate.Live(move st) } {
+        Xlate.begin(2u64, .C2O, true, 100i64, row(), "prov")
+        let a = Xlate.chunk(2u64, std.bytes.of_str("data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":1}}}\n\ndata: {\"type\":\"content_block"), false)
+        let sa = std.text.from_utf8_lossy(a.view_of())
+        assert sa.contains("chatcmpl-m")
+        assert !sa.contains("text_delta")
+        let b = Xlate.chunk(2u64, std.bytes.of_str("_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"), true)
+        let sb = std.text.from_utf8_lossy(b.view_of())
+        assert sb.contains("\"content\":\"ok\"")
+        assert sb.ends_with("data: [DONE]\n\n")
+        let _ = Xlate.finish(2u64)
+    }
+}
+
+test "xlate non-stream body" {
+    let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
+    provide { Xlate.Live(move st) } {
+        Xlate.begin(3u64, .C2O, false, 100i64, row(), "prov")
+        let a = Xlate.chunk(3u64, std.bytes.of_str("{\"id\":\"msg_1\",\"model\":\"claude-x\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"yo\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}"), true)
+        let s = std.text.from_utf8_lossy(a.view_of())
+        assert s.contains("\"object\":\"chat.completion\"")
+        assert s.contains("\"content\":\"yo\"")
+        assert s.contains("\"total_tokens\":3")
+        let _ = Xlate.finish(3u64)
+    }
+}
+
+test "sse_data_lines keeps usage" {
+    let (lines, rest) = sse_data_lines("data: {\"id\":\"chatcmpl-abcdefgh\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n")
+    assert lines.len() == 2u64
+    assert lines[1u64] == "[DONE]"
+    if !lines[0u64].contains("\"prompt_tokens\":3") { std.test.fail_msg(lines[0u64]) }
+    let v = jparse(std.bytes.of_str(lines[0u64]))
+    assert jint_of(jget(jget(v, "usage"), "prompt_tokens")) == 3i64
+}

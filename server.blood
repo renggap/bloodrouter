@@ -1,0 +1,318 @@
+// HTTP entry: auth routes, session guard, placeholders for gateway + dashboard.
+namespace bloodrouter
+
+const COOKIE: str = "br_session"
+const COOKIE_MAX_AGE: i64 = SESSION_HOURS * 3600i64
+
+@derive(std.Json)
+pub struct OkResp { ok: bool }
+
+@derive(std.Json)
+pub struct PasswordReq { password: str }
+
+@derive(std.Json)
+pub struct ReadyResp { ok: bool, setup: bool }
+
+// ---- state layer ----
+pub shareable service Auth {
+    fn limiter_check(ip: str, now_s: i64) -> bool
+    fn limiter_fail(ip: str, now_s: i64) -> i64
+    fn limiter_success(ip: str)
+}
+
+pub layer Auth.Live(move lim: std.sync.Mutex<Limiter>): Auth {
+    fn limiter_check(ip: str, now_s: i64) -> bool {
+        lim.with { mut l => Limiter.check(mut l, ip, now_s) }
+    }
+    fn limiter_fail(ip: str, now_s: i64) -> i64 {
+        lim.with { mut l => Limiter.fail(mut l, ip, now_s) }
+    }
+    fn limiter_success(ip: str) {
+        lim.with { mut l => Limiter.success(mut l, ip) }
+    }
+}
+
+fn now_s() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000i64
+}
+
+// ---- helpers ----
+fn cookie_value(req: http.Request, name: str) -> str {
+    let raw = req.header("Cookie") ?? ""
+    for part in raw.split(";") {
+        let p = part.trim()
+        if p.starts_with("${name}=") {
+            return p[name.len() + 1u64..p.len()].clone()
+        }
+    }
+    ""
+}
+
+fn json_err(status: u16, msg: str) -> http.Response {
+    let body = jencode(jput(jobj(), "error", jstr(msg.clone())))
+    http.Response.text(status, body).with_content_type("application/json")
+}
+
+// kv_get returns Option and fails sql.Error; `??` only defaults failures, so unwrap by hand.
+fn kv_str(scope: str, key: str) -> str needs { sql.Db } fails { sql.Error } {
+    let v = try { kv_get(scope, key)? } catch {
+        _ => return "",
+    }
+    if v is .Some(x) { x } else { "" }
+}
+
+fn has_password() -> bool needs { sql.Db } fails { sql.Error } {
+    kv_str("auth", "password_hash")? != ""
+}
+
+// Reads br_session cookie, verifies against kv secret + wall clock.
+pub fn session_ok(req: http.Request) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let tok = cookie_value(req, COOKIE)
+    if tok == "" { return false }
+    let secret = kv_str("auth", "secret")?
+    if secret == "" { return false }
+    verify_token(secret, tok, now_s())
+}
+
+fn ensure_secret() -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let existing = kv_str("auth", "secret")?
+    if existing != "" { return existing }
+    let s = new_secret()?
+    kv_set("auth", "secret", s)?
+    s
+}
+
+fn issue_session(secret: str) -> str needs { std.sys.Clock } {
+    make_token(secret, now_s())
+}
+
+fn session_cookie(token: str) -> str {
+    "${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${COOKIE_MAX_AGE}"
+}
+
+fn clear_cookie() -> str {
+    "${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+}
+
+// ponytail: no peer addr in http.RequestMeta on 0.0.26, so the login limiter is
+// global (one admin). Key by conn/peer when the http pkg exposes it.
+const LIMITER_KEY: str = "_"
+
+// POST /api/login. Body: {"password": "..."}.
+pub fn handle_login(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, Auth } fails { sql.Error, std.os.Errno } {
+    let now = now_s()
+    if !Auth.limiter_check(LIMITER_KEY, now) {
+        return json_err(429u16, "too many attempts, try again later")
+    }
+    if !has_password()? {
+        return json_err(409u16, "no password set")
+    }
+    let body: PasswordReq = try { req.json<PasswordReq>()? } catch {
+        _ => return json_err(400u16, "bad json"),
+    }
+    let stored = kv_str("auth", "password_hash")?
+    if !verify_password(body.password, stored) {
+        let wait = Auth.limiter_fail(LIMITER_KEY, now)
+        if wait > 0i64 {
+            return json_err(429u16, "locked for ${wait}s")
+        }
+        return json_err(401u16, "wrong password")
+    }
+    let secret = ensure_secret()?
+    Auth.limiter_success(LIMITER_KEY)
+    let tok = issue_session(secret)
+    http.Response.json(200u16, OkResp { ok: true }).with_header("Set-Cookie", session_cookie(tok))
+}
+
+// POST /api/setup. Body: {"password": "..."}. Only when no password set.
+pub fn handle_setup(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    if has_password()? {
+        return json_err(409u16, "already set up; use /api/login")
+    }
+    let body: PasswordReq = try { req.json<PasswordReq>()? } catch {
+        _ => return json_err(400u16, "bad json"),
+    }
+    if body.password.len() < 8u64 {
+        return json_err(400u16, "password must be at least 8 characters")
+    }
+    let hash = hash_password(body.password) catch {
+        _ => return json_err(500u16, "hash failed")
+    }
+    if !kv_set_if_absent("auth", "password_hash", hash)? {
+        return json_err(409u16, "already set up; use /api/login")
+    }
+    let secret = ensure_secret()?
+    let tok = issue_session(secret)
+    http.Response.json(200u16, OkResp { ok: true }).with_header("Set-Cookie", session_cookie(tok))
+}
+
+pub fn handle_logout(_req: http.Request) -> http.Response {
+    http.Response.json(200u16, OkResp { ok: true }).with_header("Set-Cookie", clear_cookie())
+}
+
+// ---- routes ----
+const R_READY: u32 = 1u32
+const R_SETUP: u32 = 2u32
+const R_LOGIN: u32 = 3u32
+const R_LOGOUT: u32 = 4u32
+const R_ME: u32 = 5u32
+const R_V1_CHAT: u32 = 7u32
+const R_V1_MESSAGES: u32 = 8u32
+const R_V1_RESPONSES: u32 = 9u32
+const R_V1_MODELS: u32 = 10u32
+// dashboard API route ids: GET = 21..23, POST = 25..27, DELETE = 29..31 (index 0 providers, 1 keys, 2 combos)
+const R_API_GET: u32 = 21u32
+const R_API_POST: u32 = 25u32
+const R_API_DELETE: u32 = 29u32
+const R_API_USAGE: u32 = 24u32
+const R_INDEX: u32 = 40u32
+
+pub layer Api: http.Exchange needs {
+    sql.Db, std.sys.Clock, std.sys.Random, Auth, Xlate, Breaker, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, http.Client,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", R_INDEX)?
+        b.add(.Get, "/api/ready", R_READY)?
+        b.add(.Post, "/api/setup", R_SETUP)?
+        b.add(.Post, "/api/login", R_LOGIN)?
+        b.add(.Post, "/api/logout", R_LOGOUT)?
+        b.add(.Get, "/api/me", R_ME)?
+        b.add(.Get, "/api/providers", R_API_GET)?
+        b.add(.Post, "/api/providers", R_API_POST)?
+        b.add(.Delete, "/api/providers", R_API_DELETE)?
+        b.add(.Get, "/api/keys", R_API_GET + 1u32)?
+        b.add(.Post, "/api/keys", R_API_POST + 1u32)?
+        b.add(.Delete, "/api/keys", R_API_DELETE + 1u32)?
+        b.add(.Get, "/api/combos", R_API_GET + 2u32)?
+        b.add(.Post, "/api/combos", R_API_POST + 2u32)?
+        b.add(.Delete, "/api/combos", R_API_DELETE + 2u32)?
+        b.add(.Get, "/api/usage", R_API_USAGE)?
+        // No catch-all patterns: the router rejects a `{param}` sibling of a literal at the same
+        // segment, so gateway routes are listed explicitly and everything else falls to 404.
+        b.add(.Post, "/v1/chat/completions", R_V1_CHAT)?
+        b.add(.Post, "/v1/messages", R_V1_MESSAGES)?
+        b.add(.Post, "/v1/responses", R_V1_RESPONSES)?
+        b.add(.Get, "/v1/models", R_V1_MODELS)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid = meta.route_id
+        if rid == R_INDEX { return .Reply(index_html()) }
+        if rid == R_READY {
+            let setup = try { has_password()? } catch {
+                _ => false,
+            }
+            return .Reply(http.Response.json(200u16, ReadyResp { ok: true, setup }).with_header("Cache-Control", "no-store"))
+        }
+        if rid == R_SETUP {
+            let r = try { handle_setup(req)? } catch {
+                _ => return .Reply(json_err(500u16, "internal error")),
+            }
+            return .Reply(r)
+        }
+        if rid == R_LOGIN {
+            let r = try { handle_login(req)? } catch {
+                _ => return .Reply(json_err(500u16, "internal error")),
+            }
+            return .Reply(r)
+        }
+        if rid == R_LOGOUT {
+            return .Reply(handle_logout(req))
+        }
+        if rid == R_ME {
+            let ok = try { session_ok(req)? } catch {
+                _ => false,
+            }
+            return .Reply(if ok { http.Response.json(200u16, OkResp { ok: true }) } else { json_err(401u16, "unauthenticated") })
+        }
+        if rid == R_API_USAGE || (rid >= R_API_GET && rid < R_API_DELETE + 3u32) {
+            let ok = try { session_ok(req)? } catch {
+                _ => false,
+            }
+            if !ok { return .Reply(json_err(401u16, "unauthenticated")) }
+            let r = try { api(meta, req)? } catch {
+                _ => return .Reply(json_err(500u16, "internal error")),
+            }
+            return .Reply(r)
+        }
+        if http.unmatched_response(req) is .Some(r) {
+            return .Reply(move r)
+        }
+        // /v1/* gateway
+        let out = try { gateway(meta, req)? } catch {
+            _ => return .Reply(json_err(502u16, "upstream error")),
+        }
+        out
+    }
+
+    // Upstream head is about to be forwarded. Cross-dialect flights get the client dialect's content type;
+    // content-length no longer matches a translated body/stream, so drop it (chunked encoding takes over).
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if !Xlate.has(meta.request_id) { return }
+        Xlate.set_status(meta.request_id, head.status)
+        // Upstream error bodies are passed through verbatim in the upstream dialect.
+        if head.status >= 400u16 { return }
+        head.headers.remove("content-length")
+        let ct = if Xlate.is_stream(meta.request_id) { "text/event-stream" } else { "application/json" }
+        let _ = try { head.headers.set("content-type", ct)? } catch {
+            _ => (),
+        }
+    }
+
+    fn pipe_chunk(meta: http.RequestMeta, _flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        if !Xlate.has(meta.request_id) {
+            if chunk.len() > 0u64 { out.push_bytes(chunk) }
+            return if done { .Done } else { .More }
+        }
+        let data = Xlate.chunk(meta.request_id, chunk, done)
+        if data.len() > 0u64 { out.push_bytes(data.view_of()) }
+        if done {
+            try { log_usage(meta.request_id)? } catch {
+                _ => (),
+            }
+            .Done
+        } else { .More }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if Xlate.has(meta.request_id) {
+            try { log_usage(meta.request_id)? } catch {
+                _ => (),
+            }
+        }
+    }
+}
+
+// Usage row for a finished flight. Client disconnects (on_close) land here with whatever tokens were seen.
+// status 0 = upstream never answered (transport failure) or client gone mid-stream -> breaker failure
+fn log_usage(flight: u64) needs { Xlate, Breaker, sql.Db } fails { sql.Error } {
+    let (r, brk, status) = match Xlate.finish(flight) { .Some(r) => r, .None => return }
+    Breaker.record(brk, status > 0u16 && status < 500u16)
+    let _ = usage_add(move r)?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict, std.os.Errno } {
+    provide { std.sys.Host } {
+        let db_path = "/home/bloodrouter/data/bloodrouter.db"
+        provide {
+            sql.sqlite.Open(db_path, readers: 2u64, busy_ms: 5000u64),
+            http.Ticker.None,
+            http.SseHub.Memory(.{}),
+            http.WorkerLane.None,
+            // PipeLane.Live needed for the gateway; private/http allowed for mock upstreams + self-hosted providers.
+            http.Client.Host,
+            http.PipeLane.Live(.{ client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true), max_in_flight: 64u64 }),
+            Auth.Live(std.sync.Mutex.new<Limiter>(Limiter.new())),
+            Xlate.Live(std.sync.Mutex.new<std.Map<u64, Flight>>([])),
+            Breaker.Live(std.sync.Mutex.new<std.Map<str, Brk>>([])),
+            Api,
+        } {
+            init_db()?
+            let (srv, handle) = http.BoundServer.bind(.{ addr: http.ANY_ADDR, port: 20130u16, drain_ms: 2000u64 })?
+            defer handle.release()
+            std.sys.Stdio.eprintln("bloodrouter listening on http://0.0.0.0:${srv.port()}")
+            srv.run()?
+        }
+        0u8
+    }
+}

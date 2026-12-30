@@ -1,0 +1,412 @@
+// Request translators: openai <-> anthropic bodies. Ported from vansrouter open-sse/translator/request/*.
+// ponytail: text + tools + tool_results only. Images/files/cache_control/reasoning extras pass through
+// untouched where the shape already matches, otherwise dropped. Add when a client needs them.
+namespace bloodrouter
+
+// ---------- openai -> claude ----------
+
+// Merge consecutive same-role messages; tool_result blocks always go in their own user message
+// right after the assistant tool_use (Anthropic hard requirement).
+pub fn openai_to_claude_request(body: std.json.Value, model: str, stream: bool) -> std.json.Value {
+    let root = jobj()
+    let root = jput(root, "model", jstr(model.clone()))
+    let mt = jget(body, "max_tokens")
+    let mt = if mt.is_number() { jint(jint_of(mt)) } else { jint(8192i64) }
+    let root = jput(root, "max_tokens", mt)
+    let root = jput(root, "stream", if stream { .Bool { value: true } } else { .Bool { value: false } })
+    let temp = jget(body, "temperature")
+    let root = if temp.is_number() { jput(root, "temperature", temp) } else { root }
+
+    // system: join all system messages
+    let sys_parts: Vec<str> = []
+    let msgs = jitems(jget(body, "messages"))
+    for m in msgs {
+        if jstr_of(jget(m, "role")) == "system" {
+            let c = jget(m, "content")
+            let t = if c.is_str() { jstr_of(c) } else { text_of_parts(c) }
+            if t != "" { sys_parts.push(t) }
+        }
+    }
+    let sys_text = join_str("\n", sys_parts)
+    let root = if sys_text != "" { jput(root, "system", jstr(sys_text)) } else { root }
+
+    // messages with merging. Stateful loop: state = (i, out, cur_role, cur_blocks).
+    let msgs = jitems(jget(body, "messages"))
+    let out = loop (i: u64 = 0u64, out: Vec<std.json.Value> = [], cur_role: str = "", cur_blocks: Vec<std.json.Value> = []) {
+        if i >= msgs.len() { break flush_msg(out.clone(), cur_role.clone(), cur_blocks.clone()) }
+        let m = msgs[i].clone()
+        let role = jstr_of(jget(m, "role"))
+        if role == "system" { continue(i + 1u64, out, cur_role, cur_blocks) }
+        let new_role = if role == "user" || role == "tool" { "user" } else { "assistant" }
+        let (tool_results, others, has_tool_use) = oai_turn(m)
+        // tool_result blocks get their own user message right after the pending assistant turn
+        let out = if tool_results.len() > 0u64 {
+            let out2 = flush_msg(out.clone(), cur_role.clone(), cur_blocks.clone())
+            let msg = jput(jput(jobj(), "role", jstr("user")), "content", vec_to_arr(tool_results))
+            push_val(out2, move msg)
+        } else { out }
+        let cur_role = if tool_results.len() > 0u64 { "" } else { cur_role }
+        let cur_blocks: Vec<std.json.Value> = if tool_results.len() > 0u64 { [] } else { cur_blocks }
+        // role change closes the pending message
+        let out = if others.len() > 0u64 && cur_role != "" && cur_role != new_role { flush_msg(out, cur_role.clone(), cur_blocks.clone()) } else { out }
+        let cur_role = if others.len() > 0u64 { new_role } else { cur_role }
+        let cur_blocks = if others.len() > 0u64 {
+            let cb = cur_blocks.clone()
+            for b in move others { cb.push(move b) }
+            cb
+        } else { cur_blocks }
+        // an assistant tool_use must be last block of its message
+        let out = if has_tool_use { flush_msg(out.clone(), cur_role.clone(), cur_blocks.clone()) } else { out }
+        let cur_role = if has_tool_use { "" } else { cur_role }
+        let cur_blocks: Vec<std.json.Value> = if has_tool_use { [] } else { cur_blocks }
+        continue(i + 1u64, out, cur_role, cur_blocks)
+    }
+    let root = jput(root, "messages", vec_to_arr(out))
+
+    // tools
+    let tools_in = jitems(jget(body, "tools"))
+    let tools: Vec<std.json.Value> = []
+    for t in tools_in {
+        let td = if jget(t, "function").is_object() { jget(t, "function") } else { t }
+        let schema = jget(td, "parameters")
+        let schema = if schema.is_object() { schema } else { jget(td, "input_schema") }
+        let schema = if schema.is_object() { schema } else { jobj() }
+        let tool = jobj()
+        let tool = jput(tool, "name", jstr(jstr_of(jget(td, "name"))))
+        let tool = jput(tool, "description", jstr(jstr_of(jget(td, "description"))))
+        let tool = jput(tool, "input_schema", schema)
+        tools.push(tool)
+    }
+    let root = if tools.len() > 0u64 { jput(root, "tools", vec_to_arr(tools)) } else { root }
+
+    // tool_choice
+    let tc = jget(body, "tool_choice")
+    let root = if tc.is_null() { root } else { jput(root, "tool_choice", oai_tool_choice(tc)) }
+    root
+}
+
+fn vec_to_arr(v: Vec<std.json.Value>) -> std.json.Value {
+    let a = jarr()
+    for x in v { a = jpush(a, x.clone()) }
+    a
+}
+
+fn push_val(move v: Vec<std.json.Value>, move x: std.json.Value) -> Vec<std.json.Value> {
+    v.push(move x)
+    v
+}
+
+fn text_of_parts(c: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    for p in jitems(c) {
+        if jstr_of(jget(p, "type")) == "text" { parts.push(jstr_of(jget(p, "text"))) }
+    }
+    join_str("\n", parts)
+}
+
+// Close the accumulating message (if any) and append it.
+fn flush_msg(move out: Vec<std.json.Value>, role: str, move blocks: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    if role == "" || blocks.len() == 0u64 { return out }
+    let msg = jput(jobj(), "role", jstr(role.clone()))
+    let msg = jput(msg, "content", vec_to_arr(blocks))
+    push_val(move out, move msg)
+}
+
+fn oai_tool_choice(tc: std.json.Value) -> std.json.Value {
+    if tc.is_str() {
+        let s = jstr_of(tc)
+        if s == "required" { return jput(jobj(), "type", jstr("any")) }
+        if s == "none" { return jput(jobj(), "type", jstr("none")) }
+        return jput(jobj(), "type", jstr("auto"))
+    }
+    let fname = jstr_of(jget(jget(tc, "function"), "name"))
+    if fname != "" {
+        let o = jput(jobj(), "type", jstr("tool"))
+        return jput(o, "name", jstr(fname))
+    }
+    let ty = jstr_of(jget(tc, "type"))
+    if ty == "auto" || ty == "any" || ty == "tool" || ty == "none" { return tc.clone() }
+    jput(jobj(), "type", jstr("auto"))
+}
+
+// Split one openai message's claude blocks into (tool_results, others, has_tool_use).
+fn oai_turn(move m: std.json.Value) -> (Vec<std.json.Value>, Vec<std.json.Value>, bool) {
+    let blocks = oai_msg_blocks(m)
+    let tr: Vec<std.json.Value> = []
+    let ot: Vec<std.json.Value> = []
+    let tu = false
+    for b in move blocks {
+        let bt = jstr_of(jget(b, "type"))
+        if bt == "tool_result" { tr.push(move b) } else { ot.push(move b) }
+        if bt == "tool_use" { tu = true }
+    }
+    (tr, ot, tu)
+}
+
+// Content blocks for one openai message in claude shape.
+fn oai_msg_blocks(m: std.json.Value) -> Vec<std.json.Value> {
+    let blocks: Vec<std.json.Value> = []
+    let role = jstr_of(jget(m, "role"))
+    let c = jget(m, "content")
+    if role == "tool" {
+        let b = jput(jobj(), "type", jstr("tool_result"))
+        let b = jput(b, "tool_use_id", jstr(jstr_of(jget(m, "tool_call_id"))))
+        let content = if c.is_str() { c.clone() } else { if c.is_array() { c.clone() } else { jstr("") } }
+        let b = jput(b, "content", content)
+        let b = jput(b, "is_error", .Bool { value: false })
+        blocks.push(b)
+        return blocks
+    }
+    if role == "user" {
+        if c.is_str() {
+            if jstr_of(c) != "" {
+                let b = jput(jobj(), "type", jstr("text"))
+                blocks.push(jput(b, "text", c.clone()))
+            }
+        } else {
+            for p in jitems(c) {
+                let pt = jstr_of(jget(p, "type"))
+                if pt == "text" {
+                    let t = jstr_of(jget(p, "text"))
+                    if t != "" {
+                        let b = jput(jobj(), "type", jstr("text"))
+                        blocks.push(jput(b, "text", jstr(t)))
+                    }
+                }
+            }
+        }
+        return blocks
+    }
+    if role == "assistant" {
+        let rc = jstr_of(jget(m, "reasoning_content"))
+        if rc != "" {
+            blocks.push(jput(jobj(), "thinking", jstr(rc)))
+        }
+        if c.is_str() {
+            let t = jstr_of(c)
+            if t != "" {
+                let b = jput(jobj(), "type", jstr("text"))
+                blocks.push(jput(b, "text", jstr(t)))
+            }
+        } else {
+            for p in jitems(c) {
+                let pt = jstr_of(jget(p, "type"))
+                if pt == "text" {
+                    let t = jstr_of(jget(p, "text"))
+                    if t != "" {
+                        let b = jput(jobj(), "type", jstr("text"))
+                        blocks.push(jput(b, "text", jstr(t)))
+                    }
+                } else if pt == "tool_use" {
+                    blocks.push(p.clone())
+                }
+            }
+        }
+        for tc in jitems(jget(m, "tool_calls")) {
+            let fn_ = jget(tc, "function")
+            let b = jput(jobj(), "type", jstr("tool_use"))
+            let b = jput(b, "id", jstr(jstr_of(jget(tc, "id"))))
+            let b = jput(b, "name", jstr(jstr_of(jget(fn_, "name"))))
+            let args = jstr_of(jget(fn_, "arguments"))
+            let parsed = jparse(std.bytes.of_str(args))
+            let input = if parsed.is_null() { jobj() } else { parsed }
+            let b = jput(b, "input", input)
+            blocks.push(b)
+        }
+        return blocks
+    }
+    blocks
+}
+
+// ---------- claude -> openai ----------
+
+pub fn claude_to_openai_request(body: std.json.Value, model: str, stream: bool) -> std.json.Value {
+    let root = jobj()
+    let root = jput(root, "model", jstr(model.clone()))
+    let root = jput(root, "stream", if stream { .Bool { value: true } } else { .Bool { value: false } })
+    // ask openai upstream for usage in the final stream chunk so usage survives translation
+    let root = if stream { jput(root, "stream_options", jput(jobj(), "include_usage", .Bool { value: true })) } else { root }
+    let mt = jget(body, "max_tokens")
+    let root = if mt.is_number() { jput(root, "max_tokens", mt) } else { root }
+    let temp = jget(body, "temperature")
+    let root = if temp.is_number() { jput(root, "temperature", temp) } else { root }
+
+    let msgs: Vec<std.json.Value> = []
+    // system (string or blocks)
+    let sys = jget(body, "system")
+    let sys_text = if sys.is_str() { jstr_of(sys) } else { text_of_parts(sys) }
+    let msgs = if sys_text != "" {
+        let m = jput(jput(jobj(), "role", jstr("system")), "content", jstr(sys_text))
+        push_val(move msgs, move m)
+    } else { msgs }
+
+    for m in jitems(jget(body, "messages")) {
+        for c in claude_msg_to_openai(m) { msgs.push(c.clone()) }
+    }
+    let msgs = fix_missing_tool_msgs(msgs)
+    let root = jput(root, "messages", vec_to_arr(msgs))
+
+    let tools: Vec<std.json.Value> = []
+    for t in jitems(jget(body, "tools")) {
+        let schema = jget(t, "input_schema")
+        let schema = if schema.is_object() { schema } else { jobj() }
+        let f = jobj()
+        let f = jput(f, "name", jstr(jstr_of(jget(t, "name"))))
+        let f = jput(f, "description", jstr(jstr_of(jget(t, "description"))))
+        let f = jput(f, "parameters", schema)
+        let tool = jput(jput(jobj(), "type", jstr("function")), "function", f)
+        tools.push(tool)
+    }
+    let root = if tools.len() > 0u64 { jput(root, "tools", vec_to_arr(tools)) } else { root }
+
+    let tc = jget(body, "tool_choice")
+    let root = if tc.is_null() { root } else { jput(root, "tool_choice", claude_tool_choice(tc)) }
+    root
+}
+
+fn claude_tool_choice(tc: std.json.Value) -> std.json.Value {
+    let ty = jstr_of(jget(tc, "type"))
+    if ty == "any" { return jstr("required") }
+    if ty == "tool" {
+        let f = jput(jobj(), "name", jstr(jstr_of(jget(tc, "name"))))
+        return jput(jput(jobj(), "type", jstr("function")), "function", f)
+    }
+    if ty == "auto" { return jstr("auto") }
+    if ty == "none" { return jstr("none") }
+    jstr("auto")
+}
+
+// One claude message -> 0..n openai messages (tool_results become separate "tool" messages first).
+fn claude_msg_to_openai(m: std.json.Value) -> Vec<std.json.Value> {
+    let role = jstr_of(jget(m, "role"))
+    let c = jget(m, "content")
+    let oai_role = if role == "user" || role == "tool" { "user" } else { "assistant" }
+    if role == "system" {
+        let t = if c.is_str() { jstr_of(c) } else { text_of_parts(c) }
+        if t.trim() == "" { return [] }
+        return [jput(jput(jobj(), "role", jstr("user")), "content", jstr("<instructions>\n${t}\n</instructions>"))]
+    }
+    if c.is_str() {
+        return [jput(jput(jobj(), "role", jstr(oai_role)), "content", c)]
+    }
+    if !c.is_array() { return [] }
+    let parts: Vec<std.json.Value> = []
+    let tool_calls: Vec<std.json.Value> = []
+    let tool_results: Vec<std.json.Value> = []
+    for b in jitems(c) {
+        let bt = jstr_of(jget(b, "type"))
+        if bt == "text" {
+            let t = jstr_of(jget(b, "text"))
+            if t != "" {
+                let p = jput(jobj(), "type", jstr("text"))
+                parts.push(jput(p, "text", jstr(t)))
+            }
+        } else if bt == "tool_use" {
+            let f = jobj()
+            let f = jput(f, "name", jstr(jstr_of(jget(b, "name"))))
+            let input = jget(b, "input")
+            let input = if input.is_object() { input } else { jobj() }
+            let f = jput(f, "arguments", jstr(jencode(input)))
+            let tc = jput(jput(jput(jobj(), "id", jstr(jstr_of(jget(b, "id")))), "type", jstr("function")), "function", f)
+            tool_calls.push(tc)
+        } else if bt == "tool_result" {
+            let rc = jget(b, "content")
+            let text = if rc.is_str() { jstr_of(rc) } else { if rc.is_array() { text_of_parts(rc) } else { if rc.is_null() { "" } else { jencode(rc) } } }
+            let tr = jput(jput(jput(jobj(), "role", jstr("tool")), "tool_call_id", jstr(jstr_of(jget(b, "tool_use_id")))), "content", jstr(text))
+            tool_results.push(tr)
+        }
+    }
+    if tool_results.len() > 0u64 {
+        let out = tool_results
+        if parts.len() > 0u64 {
+            out.push(jput(jput(jobj(), "role", jstr("user")), "content", vec_to_arr(parts)))
+        }
+        return out
+    }
+    if tool_calls.len() > 0u64 {
+        let r = jput(jobj(), "role", jstr("assistant"))
+        let r = if parts.len() > 0u64 { jput(r, "content", vec_to_arr(parts)) } else { r }
+        let r = jput(r, "tool_calls", vec_to_arr(tool_calls))
+        return [r]
+    }
+    if parts.len() > 0u64 {
+        let content: std.json.Value = if parts.len() == 1u64 && jstr_of(jget(parts[0u64], "type")) == "text" { jget(parts[0u64], "text") } else { vec_to_arr(parts) }
+        return [jput(jput(jobj(), "role", jstr(oai_role)), "content", content)]
+    }
+    if c.len() == 0u64 {
+        return [jput(jput(jobj(), "role", jstr(oai_role)), "content", jstr(""))]
+    }
+    []
+}
+
+// OpenAI requires a "tool" reply for every tool_call id; insert placeholders for missing ones.
+fn fix_missing_tool_msgs(move msgs: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0u64
+    while i < msgs.len() {
+        let m = msgs[i].clone()
+        out.push(m.clone())
+        let tcs = jitems(jget(m, "tool_calls"))
+        if tcs.len() == 0u64 { i = i + 1u64; continue }
+        let answered: Vec<str> = []
+        let j = i + 1u64
+        while j < msgs.len() {
+            let n = msgs[j].clone()
+            if jstr_of(jget(n, "role")) != "tool" { break }
+            answered.push(jstr_of(jget(n, "tool_call_id")))
+            out.push(move n)
+            j = j + 1u64
+        }
+        for tc in tcs {
+            let id = jstr_of(jget(tc, "id"))
+            if !answered.contains(id) {
+                let r = jput(jput(jput(jobj(), "role", jstr("tool")), "tool_call_id", jstr(move id)), "content", jstr("[No response received]"))
+                out.push(move r)
+            }
+        }
+        i = j
+    }
+    out
+}
+
+test "openai -> claude request" {
+    let body = jparse(std.bytes.of_str("{\"model\":\"m\",\"max_tokens\":100,\"temperature\":0.5,\"messages\":[{\"role\":\"system\",\"content\":\"be nice\"},{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"p\\\":1}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"ok\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"Read\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}],\"tool_choice\":\"required\"}"))
+    let out = openai_to_claude_request(body, "m", true)
+    let s = jencode(out)
+    assert s.contains("\"model\":\"m\"")
+    assert s.contains("\"max_tokens\":100")
+    assert s.contains("\"system\":\"be nice\"")
+    assert s.contains("\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"Read\",\"input\":{\"p\":1}")
+    assert s.contains("\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"ok\",\"is_error\":false")
+    assert s.contains("\"tool_choice\":{\"type\":\"any\"}")
+    assert s.contains("\"input_schema\":{\"type\":\"object\"}")
+    // messages: user, assistant(tool_use), user(tool_result) = 3
+    assert jitems(jget(out, "messages")).len() == 3u64
+}
+
+test "claude -> openai request" {
+    let body = jparse(std.bytes.of_str("{\"model\":\"m\",\"max_tokens\":50,\"system\":\"sys\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{\"p\":2}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}],\"tools\":[{\"name\":\"Read\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":{\"type\":\"tool\",\"name\":\"Read\"}}"))
+    let out = claude_to_openai_request(body, "m", false)
+    let s = jencode(out)
+    assert s.contains("\"role\":\"system\",\"content\":\"sys\"")
+    assert s.contains("\"role\":\"user\",\"content\":\"hi\"")
+    assert s.contains("\"tool_calls\":[{\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"p\\\":2}\"}}]")
+    assert s.contains("\"role\":\"tool\",\"tool_call_id\":\"t1\",\"content\":\"ok\"")
+    assert s.contains("\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"Read\"}}")
+    assert s.contains("\"stream\":false")
+    assert !s.contains("stream_options")
+    let o = claude_to_openai_request(jparse(std.bytes.of_str("{\"model\":\"m\",\"stream\":true,\"max_tokens\":5,\"messages\":[]}")), "m", true)
+    assert jencode(o).contains("\"stream_options\":{\"include_usage\":true}")
+}
+
+test "fix missing tool msgs" {
+    let msgs: Vec<std.json.Value> = [
+        jparse(std.bytes.of_str("{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"a\"},{\"id\":\"b\"}]}")),
+        jparse(std.bytes.of_str("{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"x\"}")),
+        jparse(std.bytes.of_str("{\"role\":\"user\",\"content\":\"next\"}")),
+    ]
+    let out = fix_missing_tool_msgs(msgs)
+    assert out.len() == 4u64
+    assert jstr_of(jget(jget(out[2u64], "tool_call_id"), "x")) == ""
+    assert jencode(jget(out[2u64], "tool_call_id")) == "\"b\""
+}
