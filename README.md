@@ -10,7 +10,7 @@ AI gateway for **custom providers only**: any OpenAI- or Anthropic-compatible en
   Upstream error bodies (status >= 400) pass through verbatim.
 - Combos: a named ordered fallback list `{providerId, model}`; circuit breaker opens a provider for 60s after 3 consecutive 5xx/transport failures.
 - API keys (`br-<hex>`) for clients, optional ACL `{"providers":[id],"combos":[name],"kinds":["llm"]}` (empty = allow all); usage logged with prompt/completion tokens.
-- Dashboard at `/`: providers (add/edit/delete), keys, combos, usage. Setup sets the password on first visit; dark/light theme toggle.
+- Dashboard at `/`: Home (base URL, endpoints, ready-to-copy curl + OpenAI/Anthropic SDK snippets with your first key), providers (add/edit/delete), keys, combos, usage. Setup sets the password on first visit; dark/light theme toggle.
 
 ## Run
 
@@ -36,15 +36,15 @@ No env config. Port, data path and caps are hardcoded (`server.blood`, `package.
 | GET/POST/DELETE | `/api/keys`, `/api/combos` | same shape (`KeyRow`, `ComboRow`); key auto-generated when blank; `/api/keys` POST updates `name`/`acl`/`is_active` on existing `id` |
 | GET    | `/api/usage`           | `{days:[{scope,value:JSON{p,c,n}}], recent:[UsageRow]}` (`api_key` masked, `status` `ok` or `upstream <code>`) |
 
-Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`, `/v1/models`. `/v1/responses` answers 501.
+Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`, `/v1/models`. `/v1/responses` answers 501. Anthropic SDK: pass the key as `auth_token`, not `api_key` (the SDK puts `api_key` in `x-api-key`, which the gateway does not read).
 
 ## Test
 
 ```
 blood check
 blood test         # 19 unit (auth, json, stream, translate, xlate)
-bash test/smoke.sh # e2e: bun mock upstream + curl, 57 checks
-bash test/smoke.sh; (./bloodrouter &); sleep 1; bun test/ui.ts   # dashboard via headless chrome CDP (after smoke seeded the db)
+bash test/smoke.sh # e2e: bun mock upstream + curl, 57 checks (the printed `passed=` counter undercounts: piped `chk` calls run in subshells)
+bash test/smoke.sh; (./bloodrouter &); sleep 1; bun test/ui.ts   # dashboard via headless chrome CDP, 15 checks (after smoke seeded the db)
 ```
 
 Smoke needs `bun`, `curl`, and writes logs to `/root/.jcode/scratch/` (edit `LOG`/cookie paths if your scratch dir differs). It wipes `data/bloodrouter.db`.
