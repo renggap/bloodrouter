@@ -1,0 +1,165 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 380" width="1280" height="380" role="img" aria-label="bloodrouter — Custom-provider AI gateway built with Blood">
+  <defs>
+    <linearGradient id="bn-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111827"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#1a2233"/>
+    </linearGradient>
+    <linearGradient id="logo-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1f2937"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="drop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f43f5e"/>
+      <stop offset="55%" stop-color="#dc1f3a"/>
+      <stop offset="100%" stop-color="#9f1239"/>
+    </linearGradient>
+    <radialGradient id="glow-l" cx="12%" cy="38%" r="32%">
+      <stop offset="0%" stop-color="#bef264" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#bef264" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-r" cx="84%" cy="86%" r="28%">
+      <stop offset="0%" stop-color="#dc1f3a" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#dc1f3a" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#374151" stroke-width="0.7" opacity="0.28"/>
+    </pattern>
+    <clipPath id="frame">
+      <rect x="1" y="1" width="1278" height="378" rx="18"/>
+    </clipPath>
+    <!-- Official Blood logo ink filter (from anomalyco/blood/raw/dev/docs/assets/blood.svg) -->
+    <filter id="ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.00346 0.00449" numOctaves="2" seed="3" result="n"/>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="13.74294" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <!-- Base canvas -->
+    <rect x="0" y="0" width="1280" height="380" fill="url(#bn-bg)"/>
+    <rect x="0" y="0" width="1280" height="296" fill="url(#grid)"/>
+    <rect x="0" y="0" width="1280" height="380" fill="url(#glow-l)"/>
+    <rect x="0" y="0" width="1280" height="380" fill="url(#glow-r)"/>
+
+    <!-- Accent top hairline -->
+    <rect x="0" y="0" width="1280" height="3" fill="#bef264" opacity="0.75"/>
+
+    <!-- ========== LEFT: bloodrouter logo + wordmark ========== -->
+    <g transform="translate(64, 86)">
+      <!-- Embedded bloodrouter mark (scaled from 256x256 -> 112x112) -->
+      <svg x="0" y="0" width="112" height="112" viewBox="0 0 256 256">
+        <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#logo-bg)" stroke="#374151" stroke-width="4"/>
+        <g fill="none" stroke="#bef264" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="128" y1="208" x2="128" y2="156"/>
+          <line x1="128" y1="128" x2="128" y2="62"/>
+          <path d="M128 134 C104 128 74 114 68 82"/>
+          <path d="M128 134 C152 128 182 114 188 82"/>
+        </g>
+        <circle cx="128" cy="54" r="14" fill="#111827" stroke="#bef264" stroke-width="6"/>
+        <circle cx="128" cy="54" r="4.5" fill="#bef264"/>
+        <circle cx="67" cy="76" r="11" fill="#111827" stroke="#bef264" stroke-width="5"/>
+        <circle cx="189" cy="76" r="11" fill="#111827" stroke="#bef264" stroke-width="5"/>
+        <circle cx="128" cy="208" r="8" fill="#bef264"/>
+        <circle cx="128" cy="136" r="32" fill="#111827" stroke="#374151" stroke-width="3"/>
+        <g transform="translate(128,136) scale(0.82) translate(-128,-138)">
+          <path d="M128 106 C128 106 105 133 105 147 C105 160 115.3 170 128 170 C140.7 170 151 160 151 147 C151 133 128 106 128 106 Z" fill="url(#drop)"/>
+          <path d="M119 144 C118.5 151 121.5 156.5 126.5 159" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" opacity="0.45"/>
+        </g>
+      </svg>
+
+      <!-- Wordmark & tagline -->
+      <text x="138" y="60" fill="#f9fafb" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="60" font-weight="800" letter-spacing="-1.5">bloodrouter</text>
+      <text x="140" y="96" fill="#9ca3af" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="20" font-weight="500">Custom-provider AI gateway</text>
+
+      <!-- Feature badges matching UI .badge.ok -->
+      <g transform="translate(0, 134)" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="13" font-weight="600">
+        <rect x="0" y="0" width="166" height="28" rx="14" fill="rgba(163,230,53,0.12)" stroke="#bef264" stroke-opacity="0.32" stroke-width="1"/>
+        <text x="83" y="18.5" text-anchor="middle" fill="#bef264">OpenAI ↔ Anthropic</text>
+
+        <rect x="176" y="0" width="136" height="28" rx="14" fill="#1f2937" stroke="#374151" stroke-width="1"/>
+        <text x="244" y="18.5" text-anchor="middle" fill="#e5e7eb">Fallback Combos</text>
+
+        <rect x="322" y="0" width="128" height="28" rx="14" fill="#1f2937" stroke="#374151" stroke-width="1"/>
+        <text x="386" y="18.5" text-anchor="middle" fill="#e5e7eb">Circuit Breaker</text>
+
+        <rect x="460" y="0" width="118" height="28" rx="14" fill="#1f2937" stroke="#374151" stroke-width="1"/>
+        <text x="519" y="18.5" text-anchor="middle" fill="#9ca3af">7.6 MB Binary</text>
+      </g>
+    </g>
+
+    <!-- ========== RIGHT: Mini UI Routing Diagram Card ========== -->
+    <g transform="translate(756, 62)">
+      <rect x="0" y="0" width="460" height="190" rx="14" fill="#1f2937" stroke="#374151" stroke-width="1.5"/>
+      <!-- Card header bar -->
+      <rect x="0" y="0" width="460" height="34" rx="14" fill="#1a2233"/>
+      <rect x="0" y="20" width="460" height="14" fill="#1a2233"/>
+      <line x1="0" y1="34" x2="460" y2="34" stroke="#374151" stroke-width="1"/>
+      <circle cx="18" cy="17" r="4" fill="#4b5563"/>
+      <circle cx="32" cy="17" r="4" fill="#4b5563"/>
+      <circle cx="46" cy="17" r="4" fill="#4b5563"/>
+      <text x="64" y="21" fill="#9ca3af" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">routes · :20130</text>
+      <rect x="394" y="9" width="52" height="16" rx="8" fill="rgba(163,230,53,0.12)"/>
+      <text x="420" y="20.5" text-anchor="middle" fill="#bef264" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">200 ok</text>
+
+      <!-- Connector curves -->
+      <path d="M168 84 C200 84 202 112 224 112" fill="none" stroke="#bef264" stroke-width="2"/>
+      <path d="M168 140 C200 140 202 112 224 112" fill="none" stroke="#4b5563" stroke-width="2" stroke-dasharray="4 4"/>
+      <path d="M256 112 C278 112 280 84 308 84" fill="none" stroke="#bef264" stroke-width="2"/>
+      <path d="M256 112 C278 112 280 140 308 140" fill="none" stroke="#4b5563" stroke-width="2" stroke-dasharray="4 4"/>
+
+      <!-- Left dialect pills -->
+      <rect x="18" y="64" width="150" height="40" rx="8" fill="#111827" stroke="#374151" stroke-width="1"/>
+      <text x="30" y="81" fill="#f9fafb" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">/v1/chat/</text>
+      <text x="30" y="96" fill="#9ca3af" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">completions</text>
+
+      <rect x="18" y="120" width="150" height="40" rx="8" fill="#111827" stroke="#374151" stroke-width="1"/>
+      <text x="30" y="137" fill="#f9fafb" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">/v1/messages</text>
+      <text x="30" y="152" fill="#9ca3af" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">Anthropic dialect</text>
+
+      <!-- Center router hub -->
+      <circle cx="240" cy="112" r="19" fill="#111827" stroke="#bef264" stroke-width="2"/>
+      <path d="M240 99 C240 99 231 110 231 115.5 C231 120.5 235 124.5 240 124.5 C245 124.5 249 120.5 249 115.5 C249 110 240 99 240 99 Z" fill="#dc1f3a"/>
+
+      <!-- Right upstream nodes -->
+      <rect x="308" y="64" width="134" height="40" rx="8" fill="#111827" stroke="#bef264" stroke-opacity="0.55" stroke-width="1"/>
+      <circle cx="323" cy="84" r="4" fill="#4ade80"/>
+      <text x="334" y="81" fill="#f9fafb" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="600">primary</text>
+      <text x="334" y="96" fill="#9ca3af" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">stream · xlate</text>
+
+      <rect x="308" y="120" width="134" height="40" rx="8" fill="#111827" stroke="#374151" stroke-width="1"/>
+      <circle cx="323" cy="140" r="4" fill="#facc15"/>
+      <text x="334" y="137" fill="#e5e7eb" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="600">fallback</text>
+      <text x="334" y="152" fill="#9ca3af" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">combo · prio 2</text>
+    </g>
+
+    <!-- ========== BOTTOM: Credits Bar with official Blood logo ========== -->
+    <rect x="0" y="296" width="1280" height="84" fill="#1a2233" opacity="0.88"/>
+    <line x1="0" y1="296" x2="1280" y2="296" stroke="#374151" stroke-width="1"/>
+
+    <!-- Left subtle metadata -->
+    <text x="64" y="344" fill="#9ca3af" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5">
+      <tspan fill="#bef264" font-weight="600">100% Blood 0.0.26</tspan>
+      <tspan dx="14" fill="#4b5563">·</tspan>
+      <tspan dx="14">SQLite</tspan>
+      <tspan dx="14" fill="#4b5563">·</tspan>
+      <tspan dx="14">Single password dashboard</tspan>
+      <tspan dx="14" fill="#4b5563">·</tspan>
+      <tspan dx="14">UI after JokoUI (MIT)</tspan>
+    </text>
+
+    <!-- Right Blood language credit + exact Blood SVG logo -->
+    <text x="1032" y="343" text-anchor="end" fill="#9ca3af" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14" font-weight="500">Built with</text>
+
+    <svg x="1048" y="315" width="164" height="46.5" viewBox="-12 -12 1307 371" fill="#dc1f3a" aria-label="Blood">
+      <title>Blood</title>
+      <g filter="url(#ink)">
+        <path transform="translate(-272.80 -229.24) scale(0.7706)" d="M494.75 307.36a20 20 0 0 1 34.5 0L648.24 510a158 158 0 1 1-272.48 0Z"/>
+        <path d="M312.9 347.2V0H412.4Q452.4 0 470.6 18.4Q488.9 36.9 488.9 79.3V94.5Q488.9 119 479.6 134.1Q470.3 149.3 451.4 154.1Q476.2 160 484.6 181.8Q493.1 203.6 493.1 234.9Q493.1 268.7 486.4 293.9Q479.7 319.2 462.2 333.2Q444.7 347.2 412.4 347.2ZM384.6 130.8H399.6Q409.9 130.8 412.8 123.3Q415.7 115.8 415.7 105.3V70.4Q415.7 53.7 400.1 53.7H384.6ZM391.9 286Q420.5 286 420.5 260.4V217Q420.5 202.2 415.8 193.6Q411.1 185 398.2 185H384.6V285.6Q389.2 286 391.9 286ZM517.2 347.2V0H590.6V288H666.1V347.2ZM774.5 350.3Q730.5 350.3 707.3 325.2Q684 300 684 252.5V87.6Q684 43 707.1 19.9Q730.1 -3.2 774.5 -3.2Q819 -3.2 842 19.9Q865 43 865 87.6V252.5Q865 300 841.8 325.2Q818.5 350.3 774.5 350.3ZM775.2 286.4Q791.8 286.4 791.8 255.9V86.4Q791.8 60.8 775.6 60.8Q757.2 60.8 757.2 87V256.3Q757.2 272.4 761.4 279.4Q765.6 286.4 775.2 286.4ZM982.2 350.3Q938.2 350.3 915 325.2Q891.7 300 891.7 252.5V87.6Q891.7 43 914.8 19.9Q937.8 -3.2 982.2 -3.2Q1026.6 -3.2 1049.7 19.9Q1072.7 43 1072.7 87.6V252.5Q1072.7 300 1049.5 325.2Q1026.2 350.3 982.2 350.3ZM982.8 286.4Q999.5 286.4 999.5 255.9V86.4Q999.5 60.8 983.3 60.8Q964.9 60.8 964.9 87V256.3Q964.9 272.4 969.1 279.4Q973.2 286.4 982.8 286.4ZM1102.3 347.2V0H1203.2Q1242.8 0 1262.9 20.8Q1282.9 41.6 1282.9 81.7V244.2Q1282.9 293.5 1264.6 320.4Q1246.4 347.2 1200.7 347.2ZM1176.1 285.8H1188.8Q1209.1 285.8 1209.1 267.3V88.2Q1209.1 70.8 1204.2 65.8Q1199.3 60.8 1184.3 60.8H1176.1Z"/>
+      </g>
+    </svg>
+  </g>
+
+  <!-- Crisp outer border -->
+  <rect x="1" y="1" width="1278" height="378" rx="18" fill="none" stroke="#374151" stroke-width="1.5"/>
+</svg>

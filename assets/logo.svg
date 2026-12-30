@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="bloodrouter logo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1f2937"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <radialGradient id="glow-red" cx="50%" cy="56%" r="36%">
+      <stop offset="0%" stop-color="#dc1f3a" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#dc1f3a" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-lime" cx="50%" cy="22%" r="45%">
+      <stop offset="0%" stop-color="#bef264" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#bef264" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="drop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f43f5e"/>
+      <stop offset="55%" stop-color="#dc1f3a"/>
+      <stop offset="100%" stop-color="#9f1239"/>
+    </linearGradient>
+    <clipPath id="card">
+      <rect x="8" y="8" width="240" height="240" rx="52"/>
+    </clipPath>
+  </defs>
+
+  <!-- Rounded dark panel matching UI palette -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)" stroke="#374151" stroke-width="3"/>
+
+  <!-- Subtle ambient glows & micro grid -->
+  <g clip-path="url(#card)">
+    <rect x="8" y="8" width="240" height="240" fill="url(#glow-lime)"/>
+    <rect x="8" y="8" width="240" height="240" fill="url(#glow-red)"/>
+    <g stroke="#374151" stroke-width="1" opacity="0.28">
+      <line x1="64" y1="8" x2="64" y2="248"/>
+      <line x1="128" y1="8" x2="128" y2="248"/>
+      <line x1="192" y1="8" x2="192" y2="248"/>
+      <line x1="8" y1="64" x2="248" y2="64"/>
+      <line x1="8" y1="128" x2="248" y2="128"/>
+      <line x1="8" y1="192" x2="248" y2="192"/>
+    </g>
+  </g>
+
+  <!-- Routing branches (lime accent #bef264) -->
+  <g fill="none" stroke="#bef264" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Trunk in from bottom -->
+    <line x1="128" y1="208" x2="128" y2="156"/>
+    <!-- Center route -->
+    <line x1="128" y1="128" x2="128" y2="62"/>
+    <!-- Left route -->
+    <path d="M128 134 C104 128 74 114 68 82"/>
+    <!-- Right route -->
+    <path d="M128 134 C152 128 182 114 188 82"/>
+  </g>
+
+  <!-- Endpoint nodes -->
+  <circle cx="128" cy="54" r="14" fill="#111827" stroke="#bef264" stroke-width="6"/>
+  <circle cx="128" cy="54" r="4.5" fill="#bef264"/>
+
+  <circle cx="67" cy="76" r="11" fill="#111827" stroke="#bef264" stroke-width="5"/>
+  <circle cx="189" cy="76" r="11" fill="#111827" stroke="#bef264" stroke-width="5"/>
+
+  <!-- Input node -->
+  <circle cx="128" cy="208" r="8" fill="#bef264"/>
+
+  <!-- Central Blood droplet hub (#dc1f3a) -->
+  <circle cx="128" cy="136" r="32" fill="#111827" stroke="#374151" stroke-width="3"/>
+  <g transform="translate(128,136) scale(0.82) translate(-128,-138)">
+    <path d="M128 106 C128 106 105 133 105 147 C105 160 115.3 170 128 170 C140.7 170 151 160 151 147 C151 133 128 106 128 106 Z" fill="url(#drop)"/>
+    <!-- Subtle specular glint -->
+    <path d="M119 144 C118.5 151 121.5 156.5 126.5 159" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" opacity="0.45"/>
+  </g>
+</svg>

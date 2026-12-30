@@ -93,6 +93,16 @@ CREATE TABLE IF NOT EXISTS request_details (
 CREATE INDEX IF NOT EXISTS idx_rd_ts ON request_details(timestamp DESC);
 ",
         },
+        .{
+            // one-time: fold existing history into the permanent daily aggregate (days already present are left alone)
+            version: 2i64,
+            name: "002_usage_daily_backfill",
+            up: "
+INSERT INTO usage_daily (date_key, data)
+SELECT substr(timestamp, 1, 10) AS day, json_object('p', SUM(prompt_tokens), 'c', SUM(completion_tokens), 'n', COUNT(*))
+FROM usage_history WHERE substr(timestamp, 1, 10) NOT IN (SELECT date_key FROM usage_daily)
+GROUP BY day;",
+        },
     ]
 }
 
@@ -200,30 +210,66 @@ pub fn combo_delete(id: str) needs { sql.Db } fails { sql.Error } {
 }
 
 // ---- usage ----
+// history keeps the last USAGE_KEEP rows for the Recent list; usage_daily is the permanent per-day aggregate,
+// updated incrementally so it stays exact after history is trimmed. Streaming flights get tokens after insert
+// via usage_update, which adds the delta.
+const USAGE_KEEP: i64 = 1000i64
+
 pub fn usage_add(move r: UsageRow) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql.exec(
+    let n = sql.exec(
         "INSERT INTO usage_history (timestamp, provider, model, api_key, api_key_name, endpoint, prompt_tokens, completion_tokens, cost, status)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [sql.text(r.timestamp), sql.text(r.provider), sql.text(r.model), sql.text(r.api_key), sql.text(r.api_key_name),
          sql.text(r.endpoint), sql.int(r.prompt_tokens), sql.int(r.completion_tokens), sql.real(r.cost), sql.text(r.status)],
     )?
+    usage_bump_day(r.timestamp[0..10], 1i64, r.prompt_tokens, r.completion_tokens)?
+    // keep only the newest USAGE_KEEP rows
+    sql.exec("DELETE FROM usage_history WHERE id NOT IN (SELECT id FROM usage_history ORDER BY id DESC LIMIT ?)", [sql.int(USAGE_KEEP)])?
+    n
 }
 
 pub fn usage_update(id: i64, pt: i64, ct: i64, status: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql.exec("UPDATE usage_history SET prompt_tokens = ?, completion_tokens = ?, status = ? WHERE id = ?",
+    let rows = sql.query_as<UsageRow>("SELECT timestamp, prompt_tokens, completion_tokens FROM usage_history WHERE id = ?", [sql.int(id)])?
+    let n = sql.exec("UPDATE usage_history SET prompt_tokens = ?, completion_tokens = ?, status = ? WHERE id = ?",
         [sql.int(pt), sql.int(ct), sql.text(status), sql.int(id)])?
+    if rows.len() > 0u64 {
+        let o = rows[0]
+        usage_bump_day(o.timestamp[0..10], 0i64, pt - o.prompt_tokens, ct - o.completion_tokens)?
+    }
+    n
 }
 
-pub fn usage_recent(limit: i64) -> Vec<UsageRow> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<UsageRow>("SELECT * FROM usage_history ORDER BY id DESC LIMIT ?", [sql.int(limit)])?
+// Add (rows, prompt, completion) to one day's aggregate, creating it if needed.
+fn usage_bump_day(day: str, n: i64, p: i64, c: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO usage_daily (date_key, data) VALUES (?, json_object('p', ?, 'c', ?, 'n', ?))
+         ON CONFLICT(date_key) DO UPDATE SET data = json_object('p', json_extract(usage_daily.data, '$.p') + ?, 'c', json_extract(usage_daily.data, '$.c') + ?, 'n', json_extract(usage_daily.data, '$.n') + ?)",
+        [sql.text(day), sql.int(p), sql.int(c), sql.int(n), sql.int(p), sql.int(c), sql.int(n)],
+    )?
+}
+
+pub fn usage_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<KvRow>("SELECT 'n' AS scope, 'n' AS key, CAST(COUNT(*) AS TEXT) AS value FROM usage_history", [])?
+    if rows.len() == 0u64 { return 0i64 }
+    std.num.parse_i64(rows[0].value) ?? 0i64
+}
+
+pub fn usage_recent_page(offset: i64, limit: i64) -> Vec<UsageRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<UsageRow>("SELECT * FROM usage_history ORDER BY id DESC LIMIT ? OFFSET ?", [sql.int(limit), sql.int(offset)])?
 }
 
 pub fn usage_totals_by_day() -> Vec<KvRow> needs { sql.Db } fails { sql.Error } {
-    // scope = date, key = 'total', value = json {p, c, n}
+    // scope = date, value = json {p, c, n}; permanent, newest first
+    sql.query_as<KvRow>("SELECT date_key AS scope, 't' AS key, data AS value FROM usage_daily ORDER BY date_key DESC", [])?
+}
+
+pub fn usage_totals_by_month(months: i64) -> Vec<KvRow> needs { sql.Db } fails { sql.Error } {
+    // scope = YYYY-MM, value = json {p, c, n}; summed from usage_daily, newest first
     sql.query_as<KvRow>(
-        "SELECT substr(timestamp, 1, 10) AS scope, 't' AS key, json_object('p', SUM(prompt_tokens), 'c', SUM(completion_tokens), 'n', COUNT(*)) AS value
-         FROM usage_history GROUP BY substr(timestamp, 1, 10) ORDER BY scope DESC LIMIT 30",
-        [],
+        "SELECT substr(date_key, 1, 7) AS scope, 't' AS key,
+                json_object('p', SUM(json_extract(data, '$.p')), 'c', SUM(json_extract(data, '$.c')), 'n', SUM(json_extract(data, '$.n'))) AS value
+         FROM usage_daily GROUP BY substr(date_key, 1, 7) ORDER BY scope DESC LIMIT ?",
+        [sql.int(months)],
     )?
 }
 

@@ -59,7 +59,8 @@ chk "usage tokens: passthrough non-stream" '"model":"mock-1","api_key_name":"tes
 chk "usage tokens: passthrough stream (2nd row)" '"status":"ok","prompt_tokens":3,"completion_tokens":4},{"provider":"Mock","model":"mock-1","api_key_name":"test","status":"ok","prompt_tokens":3,"completion_tokens":4}' < /root/.jcode/scratch/usage.json
 chk "usage tokens: cross-dialect" '"model":"mock-claude","api_key_name":"test","status":"ok","prompt_tokens":5,"completion_tokens":2' < /root/.jcode/scratch/usage.json
 chk "usage status: upstream 500" '"status":"upstream 500"' < /root/.jcode/scratch/usage.json
-echo "--- dashboard UI + API"; curl -s $B/ | chk "index html" '<main id=main></main><div id=msg></div><script>const $='
+echo "--- dashboard UI + API"; curl -s $B/ | chk "index html" '<main id=main></main><footer>Built with <a href=https://github.com/anomalyco/blood'
+curl -s $B/ | chk "footer credits" 'JokoUI</a> (MIT).</footer><div id=msg></div><script>const $='
 J=/root/.jcode/scratch/cj; rm -f $J
 curl -s $B/api/providers | chk "unauth -> 401" '"error":"unauthenticated"'
 curl -s -c $J -H 'content-type: application/json' $B/api/setup -d '{"password":"smoke-pass-1"}' | chk "setup" '"ok":true'
@@ -84,6 +85,9 @@ curl -s -b $J -H 'content-type: application/json' $B/api/combos -d '{"name":"c2"
 curl -s -b $J $B/api/combos | chk "combo list" '"name":"c2","kind":"fallback","models":[{"providerId":"prov-mock","model":"mock-1"}]'
 curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"c2","messages":[{"role":"user","content":"hi"}]}' | chk "combo routes" '"content":"hello from mock-1"'
 curl -s -b $J $B/api/usage | chk "usage endpoint" '"days":['
+curl -s -b $J $B/api/usage | chk "usage daily+monthly aggregates" '"months":[{"scope":"20'
+curl -s -b $J $B/api/usage?page=2 | chk "usage ?page=2 parsed" '"page":2'
+curl -s -b $J $B/api/usage?page=abc | chk "usage bad page -> 1" '"page":1'
 curl -s -b $J -c $J -X POST $B/api/logout | chk "logout" '"ok":true'
 curl -s -b $J $B/api/providers | chk "after logout -> 401" '"error":"unauthenticated"'
 kill $MOCK 2>/dev/null; pkill -f "^\./bloodrouter$" 2>/dev/null

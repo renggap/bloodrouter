@@ -15,7 +15,18 @@ pub struct KeyList { items: Vec<KeyRow> }
 pub struct ComboList { items: Vec<ComboRow> }
 
 @derive(std.Json)
-pub struct UsageResp { days: Vec<KvRow>, recent: Vec<UsageRow> }
+pub struct UsageResp { days: Vec<KvRow>, months: Vec<KvRow>, recent: Vec<UsageRow>, total: i64, page: i64 }
+
+const USAGE_PAGE: i64 = 25i64
+
+// ?page=N (1-based, default 1) from the raw query bytes ("page=2&x=1")
+fn usage_page(req: http.Request) -> i64 {
+    let p = std.text.from_utf8_slice(http.Request.query(req)) ?? return 1i64
+    let i = p.find("page=") ?? return 1i64
+    let s = p[i + 5u64..p.len()]
+    let end = s.find("&") ?? s.len()
+    std.num.parse_i64(s[0..end]) ?? 1i64
+}
 
 @derive(std.Json)
 pub struct IdReq { id: str = "" }
@@ -23,7 +34,10 @@ pub struct IdReq { id: str = "" }
 pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let rid = meta.route_id
     let m = http.Request.method(req)
-    if rid == R_API_USAGE { return http.Response.json(200u16, UsageResp { days: usage_totals_by_day()?, recent: usage_recent(200i64)? }) }
+    if rid == R_API_USAGE {
+        let page = if usage_page(req) > 0i64 { usage_page(req) } else { 1i64 }
+        return http.Response.json(200u16, UsageResp { days: usage_totals_by_day()?, months: usage_totals_by_month(12i64)?, recent: usage_recent_page((page - 1i64) * USAGE_PAGE, USAGE_PAGE)?, total: usage_count()?, page })
+    }
     // 0 providers, 1 keys, 2 combos
     let res = (rid - R_API_GET) % 4u32
     if m == .Get {

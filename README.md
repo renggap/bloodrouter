@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="bloodrouter — Custom-provider AI gateway built with Blood" width="100%">
+</p>
+
 # bloodrouter
 
 AI gateway for **custom providers only**: any OpenAI- or Anthropic-compatible endpoint you point it at.
@@ -10,14 +14,17 @@ AI gateway for **custom providers only**: any OpenAI- or Anthropic-compatible en
   Upstream error bodies (status >= 400) pass through verbatim.
 - Combos: a named ordered fallback list `{providerId, model}`; circuit breaker opens a provider for 60s after 3 consecutive 5xx/transport failures.
 - API keys (`br-<hex>`) for clients, optional ACL `{"providers":[id],"combos":[name],"kinds":["llm"]}` (empty = allow all); usage logged with prompt/completion tokens.
-- Dashboard at `/`: Home (base URL, endpoints, ready-to-copy curl + OpenAI/Anthropic SDK snippets with your first key), providers (add/edit/delete), keys, combos, usage. Setup sets the password on first visit; dark/light theme toggle.
+- Dashboard at `/`: Home (base URL, endpoints, ready-to-copy curl + OpenAI/Anthropic SDK snippets with your first key), providers (add/edit/delete), keys, combos, usage (daily + monthly totals, last 1000 requests paged). Setup sets the password on first visit; dark/light theme toggle.
 
 ## Run
 
 ```
 blood build -o bloodrouter && ./bloodrouter      # data/bloodrouter.db, :20130
-systemd: see bloodrouter.service
+systemd: `cp bloodrouter.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now bloodrouter`
+(Restart=always, RestartSec=2). Smoke tests need :20130 free: `systemctl stop bloodrouter` first, `systemctl start bloodrouter` after.
 ```
+
+Footprint: 7.6 MB binary, single thread, RSS 18 MB idle and unchanged after 600 streamed requests at 50 concurrency (peak 83 MB during startup/bursts). Runs fine on the smallest VPS.
 
 No env config. Port, data path and caps are hardcoded (`server.blood`, `package.blood`).
 
@@ -34,7 +41,7 @@ No env config. Port, data path and caps are hardcoded (`server.blood`, `package.
 | POST   | `/api/providers`       | `ProviderRow` (omit `id` to create). Blank `api_key` on update keeps the stored key. `base_url` trailing `/` stripped; `/v1`..`/v4` suffix not doubled. `dialect` `openai`\|`anthropic`, `auth_header` `bearer`\|`x-api-key`, `models` JSON array. |
 | DELETE | `/api/providers`       | `{"id"}`                                                                               |
 | GET/POST/DELETE | `/api/keys`, `/api/combos` | same shape (`KeyRow`, `ComboRow`); key auto-generated when blank; `/api/keys` POST updates `name`/`acl`/`is_active` on existing `id` |
-| GET    | `/api/usage`           | `{days:[{scope,value:JSON{p,c,n}}], recent:[UsageRow]}` (`api_key` masked, `status` `ok` or `upstream <code>`) |
+| GET    | `/api/usage?page=N`    | `{days, months:[{scope,value:JSON{p,c,n}}], recent:[UsageRow], total, page}`. Daily and monthly (12) aggregates are permanent; `recent` keeps the last 1000 requests, 25 per page (`api_key` masked, `status` `ok` or `upstream <code>`) |
 
 Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`, `/v1/models`. `/v1/responses` answers 501. Anthropic SDK: pass the key as `auth_token`, not `api_key` (the SDK puts `api_key` in `x-api-key`, which the gateway does not read).
 
@@ -44,16 +51,20 @@ Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`
 blood check
 blood test         # 19 unit (auth, json, stream, translate, xlate)
 bash test/smoke.sh # e2e: bun mock upstream + curl, 57 checks (the printed `passed=` counter undercounts: piped `chk` calls run in subshells)
-bash test/smoke.sh; (./bloodrouter &); sleep 1; bun test/ui.ts   # dashboard via headless chrome CDP, 15 checks (after smoke seeded the db)
+bash test/smoke.sh; (./bloodrouter &); sleep 1; bun test/ui.ts   # dashboard via headless chrome CDP, 25 checks (after smoke seeded the db)
 ```
 
-Smoke needs `bun`, `curl`, and writes logs to `/root/.jcode/scratch/` (edit `LOG`/cookie paths if your scratch dir differs). It wipes `data/bloodrouter.db`.
+Smoke needs `bun`, `curl`, and writes logs to `/root/.jcode/scratch/` (edit `LOG`/cookie paths if your scratch dir differs). It wipes `data/bloodrouter.db` and needs the systemd unit stopped.
 
 ## Layout
 
 `server.blood` routes/session, `auth.blood` argon2id + HMAC-SHA256 session tokens + API keys/ACL, `db.blood` sqlite schema + CRUD,
 `gateway.blood` routing/breaker/upstream request, `xlate.blood` per-flight response translation + usage, `stream.blood`/`translate.blood` dialect conversion,
 `api.blood` dashboard CRUD, `ui.blood` single static page, `json.blood` Value helpers.
+
+## Credits
+
+Built with [Blood](https://github.com/anomalyco/blood). Dashboard styling after [JokoUI](https://github.com/rayasabari/joko-ui) (MIT).
 
 ## Not built
 
