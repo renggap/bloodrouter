@@ -102,6 +102,10 @@ P2=$(sed 's/.*"id":"\([^"]*\)".*/\1/' $OUT/p2.json)
 curl -s -b $J -H 'content-type: application/json' $B/api/providers -d '{"id":"'$P2'","name":"Mock2","base_url":"http://127.0.0.1:9091","api_key":"sk-x","dialect":"openai","models":["mock-2"],"priority":7}' | chk "provider update" '"ok":true,"id":"'$P2'"'
 curl -s -b $J $B/api/providers | chk "provider list (priority kept, created_at set, api_key masked)" '"id":"'$P2'","name":"Mock2","base_url":"http://127.0.0.1:9091","api_key":"****","dialect":"openai","auth_header":"bearer","models":["mock-2"],"extra_headers":{},"proxy_url":"","priority":7,"is_active":1,"kind":"llm","created_at":"20'
 curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-2","messages":[{"role":"user","content":"hi"}]}' | chk "new provider routes" '"content":"hello from mock-2"'
+curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"Mock2/mock-2","messages":[{"role":"user","content":"hi"}]}' | chk "Name/model pin routes, prefix stripped upstream" '"content":"hello from mock-2"'
+curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"Mock2/mock-1","messages":[{"role":"user","content":"hi"}]}' | chk "pin to provider lacking model -> 404" 'no provider for model Mock2/mock-1'
+curl -s -H 'Authorization: Bearer br-test123' $B/v1/models | chk "models list has pinned id" '"id":"Mock/mock-1"'
+curl -s -b $J -H 'content-type: application/json' $B/api/providers -d '{"name":"Mock","base_url":"http://127.0.0.1:9091","api_key":"sk-x","dialect":"openai","models":["mock-9"]}' | chk "duplicate provider name -> 409" '"error":"provider name already exists"'
 curl -s -b $J -H 'content-type: application/json' -X DELETE $B/api/providers -d '{"id":"'$P2'"}' | chk "provider delete" '"ok":true'
 curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-2","messages":[{"role":"user","content":"hi"}]}' | chk "deleted provider -> 404" 'no provider for model mock-2'
 curl -s -b $J -H 'content-type: application/json' $B/api/providers -d '{"name":"bad","base_url":"http://x","models":"nope"}' | chk "provider validation" 'models (JSON array) required'
@@ -113,6 +117,19 @@ curl -s -b $J -H 'content-type: application/json' -X DELETE $B/api/keys -d '{"id
 curl -s -H "Authorization: Bearer $K2" -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-1","messages":[{"role":"user","content":"hi"}]}' | chk "deleted key -> 401" 'invalid API key'
 curl -s -b $J -H 'content-type: application/json' $B/api/combos -d '{"name":"c2","models":[{"providerId":"prov-mock","model":"mock-1"}]}' | chk "combo create" '"ok":true,"id":"combo-'
 curl -s -b $J $B/api/combos | chk "combo list" '"name":"c2","kind":"fallback","models":[{"providerId":"prov-mock","model":"mock-1"}]'
+curl -s -b $J -H 'content-type: application/json' $B/api/combos -d '{"name":"bad","kind":"random","models":[]}' | chk "combo bad kind -> 400" '"error":"kind must be fallback, round-robin or weighted"'
+curl -s -b $J -H 'content-type: application/json' $B/api/combos -d '{"name":"a/b","models":[]}' | chk "combo name with slash -> 400" 'combo name cannot contain'
+curl -s -b $J -H 'content-type: application/json' $B/api/combos -d '{"name":"hw","kind":"weighted","models":[{"providerId":"prov-mock","model":"mock-1","weight":9999}]}' | chk "combo weight > 1000 -> 400" '"error":"step weight must be <= 1000"'
+# round-robin / weighted: need a 2nd live provider, create a throwaway one
+curl -s -b $J -H 'content-type: application/json' $B/api/providers -d '{"name":"MockRR","base_url":"http://127.0.0.1:9091","api_key":"sk-x","dialect":"openai","models":["mock-2"]}' > $OUT/prr.json
+PRR=$(sed 's/.*"id":"\([^"]*\)".*/\1/' $OUT/prr.json)
+curl -s -b $J -H 'content-type: application/json' $B/api/combos -d '{"name":"crr","kind":"round-robin","models":[{"providerId":"prov-mock","model":"mock-1"},{"providerId":"'$PRR'","model":"mock-2"}]}' | chk "combo round-robin create" '"ok":true'
+for i in 1 2 3 4; do curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"crr","messages":[{"role":"user","content":"hi"}]}' | grep -o 'hello from mock-[0-9]' >> $OUT/rr.txt; done
+RR=$(tr '\n' ' ' < $OUT/rr.txt); if [[ $RR == "hello from mock-1 hello from mock-2 hello from mock-1 hello from mock-2 " ]]; then echo "ok   combo round-robin starts at step 1, alternates: $RR"; pass=$((pass+1)); else echo "FAIL combo round-robin order: got $RR"; fail=$((fail+1)); fi
+curl -s -b $J -H 'content-type: application/json' $B/api/combos -d '{"name":"cw","kind":"weighted","models":[{"providerId":"prov-mock","model":"mock-1","weight":1},{"providerId":"'$PRR'","model":"mock-2","weight":99}]}' | chk "combo weighted create (w 1 vs 99)" '"ok":true'
+for i in 1 2 3 4 5 6; do curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"cw","messages":[{"role":"user","content":"hi"}]}' | grep -o 'hello from mock-[0-9]' >> $OUT/w.txt; done
+if grep -q 'mock-2' $OUT/w.txt; then echo "ok   combo weighted: heavy step picked ($(tr '\n' ' ' < $OUT/w.txt))"; pass=$((pass+1)); else echo "FAIL combo weighted never picked w99: $(tr '\n' ' ' < $OUT/w.txt)"; fail=$((fail+1)); fi
+curl -s -b $J -H 'content-type: application/json' -X DELETE $B/api/providers -d '{"id":"'$PRR'"}' > /dev/null; rm -f $OUT/rr.txt $OUT/w.txt
 curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"c2","messages":[{"role":"user","content":"hi"}]}' | chk "combo routes" '"content":"hello from mock-1"'
 curl -s -b $J $B/api/usage | chk "usage endpoint" '"days":['
 curl -s -b $J $B/api/usage | chk "usage daily+monthly aggregates" '"months":[{"scope":"20'

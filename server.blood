@@ -176,7 +176,7 @@ const R_INDEX: u32 = 40u32
 const R_LOGO: u32 = 41u32
 
 pub layer Api: http.Exchange needs {
-    sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, Auth, Xlate, Breaker, Restarter, DlOpts, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, http.Client, ComboSteps,
+    sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, Auth, Xlate, Breaker, Restarter, DlOpts, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, http.Client, ComboSteps, ComboRR,
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_INDEX)?
@@ -338,6 +338,7 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict, std.
             ComboLane,
             http.PipeLane.Live(.{ client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true), max_in_flight: 64u64 }),
             ComboSteps.Live(std.sync.Mutex.new<std.Map<u64, (Vec<ComboStep>, Vec<u8>)>>([])),
+            ComboRR.Live(std.sync.Mutex.new<std.Map<str, u64>>([])),
             Auth.Live(std.sync.Mutex.new<Limiter>(Limiter.new())),
             Xlate.Live(std.sync.Mutex.new<std.Map<u64, Flight>>([])),
             Breaker.Live(std.sync.Mutex.new<std.Map<str, Brk>>([])),

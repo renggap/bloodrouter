@@ -15,7 +15,7 @@ AI gateway for **custom providers only**: any OpenAI- or Anthropic-compatible en
 - `/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic): routed to a provider by `model`.
 - Cross-dialect: an OpenAI client can hit an Anthropic provider and vice versa (stream + non-stream, tools).
   Upstream error bodies (status >= 400) pass through verbatim.
-- Combos: a named ordered fallback list `{providerId, model}`; circuit breaker opens a provider for 60s after 3 consecutive 5xx/transport failures.
+- Combos: a named list of `{providerId, model, weight?}` steps. `kind` = `fallback` (first step, then next on failure), `round-robin` (start rotates each request) or `weighted` (start picked randomly by per-step `weight`, default 1); the remaining steps always serve as fallbacks. Circuit breaker opens a provider for 60s after 3 consecutive 5xx/transport failures.
 - API keys (`br-<hex>`) for clients, optional ACL `{"providers":[id],"combos":[name],"kinds":["llm"]}` (empty = allow all); usage logged with prompt/completion tokens.
 - Dashboard at `/`: Home (base URL, endpoints, ready-to-copy curl + OpenAI/Anthropic SDK snippets with your first key), providers (add/edit/delete with a **Test provider** probe), keys, combos, plugins, usage (KPIs + per-day and per-month charts, last 1000 requests paged). Setup sets the password on first visit; dark/light theme toggle.
 - Plugins (dashboard toggles, `GET/POST /api/plugins`): agent skills (Ponytail, Caveman, RTK) prepended to the `system` prompt of every proxied request, in both dialects, with a variant selector. Loop Guard (on/off) appends a `[ROUTER NOTE]` correction to the last message when the history repeats a tool call or text loop. Circuit Breaker is a switch too (default on, same behaviour as before).
@@ -81,7 +81,7 @@ Measured with 600 streamed `/v1/chat/completions` requests at 50 concurrent, RSS
 | GET/POST/DELETE | `/api/keys`, `/api/combos` | same shape (`KeyRow`, `ComboRow`); key auto-generated when blank; `/api/keys` POST updates `name`/`acl`/`is_active` on existing `id` |
 | GET    | `/api/usage?page=N`    | `{days, months:[{scope,value:JSON{p,c,n}}], recent:[UsageRow], total, page}`. Daily and monthly (12) aggregates are permanent; `recent` keeps the last 1000 requests, 25 per page (`api_key` masked, `status` `ok` or `upstream <code>`) |
 
-Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`, `/v1/models`. `/v1/responses` answers 501. Anthropic SDK: pass the key as `auth_token`, not `api_key` (the SDK puts `api_key` in `x-api-key`, which the gateway does not read).
+Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`, `/v1/models`. `/v1/responses` answers 501. When several providers list the same model, pin one with `Name/model` (exact provider name, e.g. `OpenRouter/glm-5.4`); the prefix is stripped before upstream and bare names keep the default route. Anthropic SDK: pass the key as `auth_token`, not `api_key` (the SDK puts `api_key` in `x-api-key`, which the gateway does not read).
 
 ## Test
 

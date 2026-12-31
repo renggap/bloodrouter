@@ -131,7 +131,7 @@ try {
   chk("models listed for provider", (await evaljs("document.querySelectorAll('#cmod input').length")) === 4);
   await evaljs(`(async()=>{const c=document.querySelectorAll('#cmod input');c[0].click();c[3].click();document.querySelector('#cadd').click();})()`); await sleep(200);
   chk("two steps added", (await evaljs("document.querySelectorAll('#csteps li[data-step]').length")) === 2);
-  chk("hidden models input has JSON steps", (await evaljs("document.querySelector('#f_models').value")) === JSON.stringify([{ providerId: p1.id, model: "gpt-4o" }, { providerId: p1.id, model: "sonnet" }]), await evaljs("document.querySelector('#f_models').value"));
+  chk("hidden models input has JSON steps", (await evaljs("JSON.stringify(JSON.parse(document.querySelector('#f_models').value).map(s=>({providerId:s.providerId,model:s.model})))")) === JSON.stringify([{ providerId: p1.id, model: "gpt-4o" }, { providerId: p1.id, model: "sonnet" }]), await evaljs("document.querySelector('#f_models').value"));
   chk("taken models disabled in picker", await evaljs("document.querySelectorAll('#cmod input:disabled:checked').length") === 2);
   await evaljs(`(async()=>{const sel=document.querySelector('#cprov');sel.value='${p2.id}';sel.dispatchEvent(new Event('change',{bubbles:true}));})()`); await sleep(200);
   await evaljs(`(async()=>{document.querySelector('#cmod input').click();document.querySelector('#cadd').click();})()`); await sleep(200);
@@ -149,7 +149,8 @@ try {
   const combos = (await (await fetch(`${base}/api/combos`, { headers: { cookie: await cookie() } })).json()).items as any[];
   const c = combos.find((x: any) => x.name === "combo-e2e");
   chk("combo saved", !!c, JSON.stringify(combos));
-  chk("combo steps order = [m-a via p2, sonnet via nl-provider] (after drag+remove)", JSON.stringify(c?.models) === JSON.stringify([{ providerId: p2.id, model: "m-a" }, { providerId: p1.id, model: "sonnet" }]), JSON.stringify(c?.models));
+  chk("combo steps order = [m-a via p2, sonnet via nl-provider] (after drag+remove)", JSON.stringify((c?.models||[]).map((s: any) => ({ providerId: s.providerId, model: s.model }))) === JSON.stringify([{ providerId: p2.id, model: "m-a" }, { providerId: p1.id, model: "sonnet" }]), JSON.stringify(c?.models));
+  chk("combo steps carry weight 1 by default", (c?.models||[]).every((s: any) => s.weight === 1), JSON.stringify(c?.models));
   await go("combos");
   await evaljs(`document.querySelector('[data-edit=combos][data-id="${c.id}"]').click()`); await sleep(300);
   chk("edit combo loads steps into builder", (await evaljs("document.querySelectorAll('#csteps li[data-step]').length")) === 2 && (await evaljs("document.querySelector('#cform-h').textContent")) === "Edit combo");

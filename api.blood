@@ -171,6 +171,10 @@ pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { s
                     .None => (),
                 }
             }
+            // provider names are routing prefixes ("Name/model"), so two llm providers cannot share one
+            for q in providers_list("llm")? {
+                if q.id != r.id && q.name == r.name { return json_err(409u16, "provider name already exists") }
+            }
             r.updated_at = now.clone()
             if r.created_at == "" { r.created_at = now }
             provider_save(move r.clone())?
@@ -193,6 +197,10 @@ pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { s
                 _ => return json_err(400u16, "bad json"),
             }
             if r.name == "" || !jparse(std.bytes.of_str(r.models)).is_array() { return json_err(400u16, "name and models (JSON array) required") }
+            if r.kind != "fallback" && r.kind != "round-robin" && r.kind != "weighted" { return json_err(400u16, "kind must be fallback, round-robin or weighted") }
+            if r.name.contains("/") { return json_err(400u16, "combo name cannot contain '/' (reserved for Name/model provider pins)") }
+            let w = jparse(std.bytes.of_str(r.models))
+            for e in jitems(w) { if jint_of(jget(e, "weight")) > 1000i64 { return json_err(400u16, "step weight must be <= 1000") } }
             if r.id == "" { r.id = "combo-${random_hex(6u64)?}" } else { r.created_at = combo_created_at(r.id.clone())? }
             match combo_get_by_name(r.name.clone())? {
                 .Some(c) => if c.id != r.id { return json_err(409u16, "combo name already exists") },
@@ -210,4 +218,3 @@ pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { s
 fn combo_created_at(id: str) -> str needs { sql.Db } fails { sql.Error } {
     match combo_get(id)? { .Some(c) => c.created_at, .None => "" }
 }
-
