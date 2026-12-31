@@ -3,7 +3,7 @@
 namespace bloodrouter
 
 // Single source of truth for the running build. package.blood must match (test/smoke.sh asserts it).
-pub const VERSION: str = "0.1.2"
+pub const VERSION: str = "0.1.3"
 
 const REPO: str = "renggap/bloodrouter"
 const RELEASES_URL: str = "https://api.github.com/repos/${REPO}/releases/latest"

@@ -1,6 +1,6 @@
 Package {
     name: "bloodrouter"
-    version: "0.1.2"
+    version: "0.1.3"
     src: "."
     entry: "bloodrouter.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

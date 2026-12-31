@@ -1,6 +1,6 @@
 // Dashboard e2e over CDP (chrome headless + bun websocket). Usage: bun test/ui.ts  (expects server on :20130 set up by test/smoke.sh; PW= overrides password)
 // Logs in through the real form, visits each page, reports console errors + visible text.
-const PORT = 9333, PROF = "/root/.jcode/scratch/chrome-prof";
+const PORT = 9333, PROF = require("os").tmpdir() + "/bloodrouter-chrome-prof";
 // A chrome left over from an aborted run keeps the port and a logged-in profile; kill it or we attach to the old one.
 Bun.spawnSync(["pkill", "-f", `remote-debugging-port=${PORT}`]); Bun.spawnSync(["rm", "-rf", PROF]);
 const chrome = Bun.spawn(["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu", `--remote-debugging-port=${PORT}`,
@@ -19,7 +19,7 @@ try {
   const send = (method: string, params: any = {}) => new Promise<any>(r => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
   const evaljs = async (expr: string) => { const r = await send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true }); if (r.result?.exceptionDetails) throw new Error("page eval threw: " + (r.result.exceptionDetails.exception?.description ?? r.result.exceptionDetails.text) + " <= " + expr.slice(0, 80)); return r.result?.result?.value; };
   await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable");
-  await send("Page.navigate", { url: "http://127.0.0.1:20130/" });
+  await send("Page.navigate", { url: (process.argv[2] ?? "http://127.0.0.1:20130") + "/" });
   const base = process.argv[2] ?? "http://127.0.0.1:20130";
   let formTitle: any; for (let i = 0; i < 50; i++) { formTitle = await evaljs("document.querySelector('#loginbox h3')?.textContent"); if (formTitle) break; await sleep(100); }
   console.log("login form:", formTitle);

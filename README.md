@@ -17,14 +17,31 @@ AI gateway for **custom providers only**: any OpenAI- or Anthropic-compatible en
   Upstream error bodies (status >= 400) pass through verbatim.
 - Combos: a named ordered fallback list `{providerId, model}`; circuit breaker opens a provider for 60s after 3 consecutive 5xx/transport failures.
 - API keys (`br-<hex>`) for clients, optional ACL `{"providers":[id],"combos":[name],"kinds":["llm"]}` (empty = allow all); usage logged with prompt/completion tokens.
-- Dashboard at `/`: Home (base URL, endpoints, ready-to-copy curl + OpenAI/Anthropic SDK snippets with your first key), providers (add/edit/delete), keys, combos, usage (daily + monthly totals, last 1000 requests paged). Setup sets the password on first visit; dark/light theme toggle.
+- Dashboard at `/`: Home (base URL, endpoints, ready-to-copy curl + OpenAI/Anthropic SDK snippets with your first key), providers (add/edit/delete with a **Test provider** probe), keys, combos, usage (KPIs + per-day and per-month charts, last 1000 requests paged). Setup sets the password on first visit; dark/light theme toggle.
 
-## Run
+## Install
+
+One line, Linux x86_64 with systemd (prebuilt binary, no toolchain needed):
 
 ```
-blood build -o bloodrouter && ./bloodrouter      # data/bloodrouter.db, :20130
-systemd: `cp bloodrouter.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now bloodrouter`
-(Restart=always, RestartSec=2). Smoke tests need :20130 free: `systemctl stop bloodrouter` first, `systemctl start bloodrouter` after.
+curl -fsSL https://raw.githubusercontent.com/renggap/bloodrouter/main/install.sh | sudo sh
+```
+
+Downloads the latest GitHub release, verifies its SHA-256, installs to `/usr/local/bin/bloodrouter`, writes a systemd unit (data in `/var/lib/bloodrouter/data/`), starts it and prints the dashboard URL: `http://<host>:20130`. Open it and set the password on first visit.
+
+Pin a version with `sudo VERSION=v0.1.2 sh install.sh`. Upgrading is the same command again: the binary is replaced and the service restarted, data is kept.
+
+Manual / no systemd:
+
+```
+curl -L -o bloodrouter https://github.com/renggap/bloodrouter/releases/latest/download/bloodrouter-linux-x86_64
+chmod +x bloodrouter && ./bloodrouter        # data/bloodrouter.db next to the binary, :20130
+```
+
+From source (needs [Blood](https://github.com/anomalyco/blood) 0.0.26):
+
+```
+blood build -o bloodrouter && ./bloodrouter
 ```
 
 No env config. Port, data path and caps are hardcoded (`server.blood`, `package.blood`).
@@ -71,12 +88,14 @@ Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`
 blood check
 blood test         # 19 unit (auth, json, stream, translate, xlate)
 bash test/smoke.sh # e2e: bun mock upstream + curl, 61 checks, exit 1 on any failure
-bash test/smoke.sh; (./bloodrouter &); sleep 1; bun test/ui.ts   # dashboard via headless chrome CDP, 25 checks (after smoke seeded the db)
+bash test/smoke.sh; (./bloodrouter &); sleep 1; bun test/ui.ts   # dashboard via headless chrome CDP (after smoke seeded the db)
 ```
 
-Smoke needs `bun`, `curl`, and writes logs to `/root/.jcode/scratch/` (edit `LOG`/cookie paths if your scratch dir differs). It wipes `data/bloodrouter.db` and needs the systemd unit stopped.
+Smoke needs `bun` and `curl`, writes logs to `$OUT` (default `${TMPDIR:-/tmp}/bloodrouter-test`), wipes `data/bloodrouter.db` and needs port 20130 free (`systemctl stop bloodrouter` first).
 
 ## Layout
+
+`install.sh` one-line installer (release download, checksum, systemd unit). `scripts/release.sh` publishes a GitHub release (`bloodrouter-linux-x86_64` + `SHA256SUMS`) that the installer and the in-app updater both consume.
 
 `server.blood` routes/session, `auth.blood` argon2id + HMAC-SHA256 session tokens + API keys/ACL, `db.blood` sqlite schema + CRUD,
 `gateway.blood` routing/breaker/upstream request, `xlate.blood` per-flight response translation + usage, `stream.blood`/`translate.blood` dialect conversion,

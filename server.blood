@@ -167,13 +167,21 @@ const R_API_DELETE: u32 = 29u32
 const R_API_USAGE: u32 = 24u32
 const R_UPDATE_CHECK: u32 = 33u32
 const R_UPDATE_APPLY: u32 = 34u32
+const R_PROVIDER_TOGGLE: u32 = 35u32
+const R_PROVIDER_REORDER: u32 = 36u32
+const R_PROVIDER_TEST: u32 = 37u32
 const R_INDEX: u32 = 40u32
+const R_LOGO: u32 = 41u32
 
 pub layer Api: http.Exchange needs {
-    sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, Auth, Xlate, Breaker, Restarter, DlOpts, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, http.Client,
+    sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, Auth, Xlate, Breaker, Restarter, DlOpts, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, http.Client, ComboSteps,
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_INDEX)?
+        b.add(.Get, "/logo.svg", R_LOGO)?
+        b.add(.Post, "/api/providers/toggle", R_PROVIDER_TOGGLE)?
+        b.add(.Post, "/api/providers/reorder", R_PROVIDER_REORDER)?
+        b.add(.Post, "/api/providers/test", R_PROVIDER_TEST)?
         b.add(.Get, "/api/ready", R_READY)?
         b.add(.Post, "/api/setup", R_SETUP)?
         b.add(.Post, "/api/login", R_LOGIN)?
@@ -202,6 +210,7 @@ pub layer Api: http.Exchange needs {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let rid = meta.route_id
         if rid == R_INDEX { return .Reply(index_html()) }
+        if rid == R_LOGO { return .Reply(logo_svg()) }
         if rid == R_READY {
             let setup = try { has_password()? } catch {
                 _ => false,
@@ -229,7 +238,7 @@ pub layer Api: http.Exchange needs {
             }
             return .Reply(if ok { http.Response.json(200u16, OkResp { ok: true }) } else { json_err(401u16, "unauthenticated") })
         }
-        if rid == R_API_USAGE || (rid >= R_API_GET && rid < R_API_DELETE + 3u32) {
+        if rid == R_API_USAGE || rid == R_PROVIDER_TOGGLE || rid == R_PROVIDER_REORDER || rid == R_PROVIDER_TEST || (rid >= R_API_GET && rid < R_API_DELETE + 3u32) {
             let ok = try { session_ok(req)? } catch {
                 _ => false,
             }
@@ -297,7 +306,8 @@ pub layer Api: http.Exchange needs {
 
 // Usage row for a finished flight. Client disconnects (on_close) land here with whatever tokens were seen.
 // status 0 = upstream never answered (transport failure) or client gone mid-stream -> breaker failure
-fn log_usage(flight: u64) needs { Xlate, Breaker, sql.Db } fails { sql.Error } {
+fn log_usage(flight: u64) needs { Xlate, Breaker, sql.Db, ComboSteps } fails { sql.Error } {
+    ComboSteps.drop(flight)
     let (r, brk, status) = match Xlate.finish(flight) { .Some(r) => r, .None => return }
     Breaker.record(brk, status > 0u16 && status < 500u16)
     let _ = usage_add(move r)?
@@ -316,9 +326,15 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict, std.
             http.Ticker.None,
             http.SseHub.Memory(.{}),
             http.WorkerLane.None,
-            // PipeLane.Live needed for the gateway; private/http allowed for mock upstreams + self-hosted providers.
-            http.Client.Host,
+            // Client.Host bundle expanded (Host is the outer provide) so the buffered Client shares PipeLane's transport policy:
+            // http + private IPs allowed for self-hosted providers. Fail-closed Client.Live would reject "Test provider" on http:// upstreams.
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            // ComboLane wraps PipeLane.Live: retries the next combo step when an upstream 5xx/dial error arrives before any byte reached the client.
+            ComboLane,
             http.PipeLane.Live(.{ client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true), max_in_flight: 64u64 }),
+            ComboSteps.Live(std.sync.Mutex.new<std.Map<u64, (Vec<ComboStep>, Vec<u8>)>>([])),
             Auth.Live(std.sync.Mutex.new<Limiter>(Limiter.new())),
             Xlate.Live(std.sync.Mutex.new<std.Map<u64, Flight>>([])),
             Breaker.Live(std.sync.Mutex.new<std.Map<str, Brk>>([])),
@@ -345,8 +361,11 @@ pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict, std.
             http.WorkerLane.None,
             std.tasks.PoolTasks,
             http.DnsLookup,
-            http.Client.Live,
+            // Buffered ClientFetch (dashboard "Test provider" GET /models). Same transport policy as PipeLane below: http + private IPs allowed.
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            ComboLane,
             http.PipeLane.Live(.{ client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true), max_in_flight: 64u64 }),
+            ComboSteps.Live(std.sync.Mutex.new<std.Map<u64, (Vec<ComboStep>, Vec<u8>)>>([])),
             Auth.Live(std.sync.Mutex.new<Limiter>(Limiter.new())),
             Xlate.Live(std.sync.Mutex.new<std.Map<u64, Flight>>([])),
             Breaker.Live(std.sync.Mutex.new<std.Map<str, Brk>>([])),

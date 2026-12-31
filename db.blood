@@ -172,6 +172,16 @@ pub fn provider_delete(id: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("DELETE FROM providers WHERE id = ?", [sql.text(id)])?
 }
 
+// Flip a provider on/off without touching anything else (the dashboard switch). No-op for unknown ids.
+pub fn provider_set_active(id: str, is_active: bool) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE providers SET is_active = ?, updated_at = ? WHERE id = ?", [sql.int(if is_active { 1i64 } else { 0i64 }), sql.text(now_iso()?), sql.text(id)])?
+}
+
+// Rewrite one provider's routing priority (drag-and-drop ranking on the dashboard).
+pub fn provider_set_priority(id: str, priority: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE providers SET priority = ?, updated_at = ? WHERE id = ?", [sql.int(priority), sql.text(now_iso()?), sql.text(id)])?
+}
+
 // ---- api keys ----
 pub fn keys_list() -> Vec<KeyRow> needs { sql.Db } fails { sql.Error } {
     sql.query_as<KeyRow>("SELECT * FROM api_keys ORDER BY created_at DESC", [])?

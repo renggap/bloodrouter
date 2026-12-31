@@ -24,6 +24,10 @@ pub shareable service Xlate {
     fn has(flight: u64) -> bool
     fn is_stream(flight: u64) -> bool
     fn set_status(flight: u64, status: u16)
+    // Combo fallback: re-point the flight at the next step (fresh translator state, that step's usage row + breaker key).
+    fn retarget(flight: u64, move dir: Dir, created: i64, move row: UsageRow, brk: str)
+    // Breaker key (provider id) of the flight's current step.
+    fn brk(flight: u64) -> str
     // Feed upstream bytes; returns bytes to send to client now.
     fn chunk(flight: u64, data: [u8], done: bool) -> Vec<u8>
     // Remove and return the flight's (usage row with tokens + status filled in, breaker key, http status) for logging.
@@ -50,6 +54,17 @@ pub layer Xlate.Live(move st: std.sync.Mutex<std.Map<u64, Flight>>): Xlate {
             let f = match m.get_cloned(flight) { .Some(v) => v, .None => return }
             let f = Flight { status, ..f }
             m.insert(flight, f)
+        }
+    }
+    fn retarget(flight: u64, move dir: Dir, created: i64, move row: UsageRow, brk: str) {
+        st.with { mut m =>
+            let stream = match m.get_view(flight) { .Some(f) => f.stream, .None => return }
+            m.insert(flight, Flight { dir, stream, c2o: c2o_new(created), o2c: o2c_new(), pending: "", body: [], out: [], row, status: 0u16, brk: brk.clone() })
+        }
+    }
+    fn brk(flight: u64) -> str {
+        st.with { m =>
+            match m.get_view(flight) { .Some(f) => f.brk.clone(), .None => "" }
         }
     }
     fn chunk(flight: u64, data: [u8], done: bool) -> Vec<u8> {

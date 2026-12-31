@@ -42,9 +42,16 @@ const BR_OPEN_SECS: i64 = 60i64
 
 struct Brk { fails: i64, until: i64 }
 
+// "ok" = healthy or no recent failures, "failing" = 1-2 consecutive failures, "open" = tripped (>= 3), auto-closes after 60s.
+pub fn breaker_state(fails: i64, until: i64, now: i64) -> str {
+    if until > now { return "open" }
+    if fails > 0i64 { "failing" } else { "ok" }
+}
+
 pub shareable service Breaker {
     fn allows(id: str) -> bool
     fn record(id: str, ok: bool)
+    fn state(id: str) -> str
 }
 
 pub layer Breaker.Live(move st: std.sync.Mutex<std.Map<str, Brk>>): Breaker needs { std.sys.Clock } {
@@ -52,6 +59,12 @@ pub layer Breaker.Live(move st: std.sync.Mutex<std.Map<str, Brk>>): Breaker need
         let now = now_s()
         st.with { m =>
             match m.get_view(id) { .None => true, .Some(b) => now >= b.until }
+        }
+    }
+    fn state(id: str) -> str {
+        let now = now_s()
+        st.with { m =>
+            match m.get_view(id) { .None => "ok", .Some(b) => breaker_state(b.fails, b.until, now) }
         }
     }
     fn record(id: str, ok: bool) {
@@ -112,6 +125,24 @@ fn extra_headers_of(p: ProviderRow) -> Vec<(str, str)> {
 }
 
 // Build the upstream request. Caller decides dialect/path.
+// Dashboard "Test provider": GET {base}/models with the provider's auth, 10s timeout, 64 KiB body cap. No tokens spent.
+pub fn models_probe(move p: ProviderRow) -> http.ClientRequest {
+    let url = join_upstream_url(p.base_url.clone(), R_V1_MODELS, p.dialect.clone())
+    let api_key = p.api_key.clone()
+    let hdrs: Vec<(str, str)> = if p.auth_header == "x-api-key" { [("x-api-key", api_key)] } else { [("Authorization", "Bearer ${api_key}")] }
+    let r = http.ClientRequest.get(url).with_max_response_bytes(65_536u64).with_timeout(http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 10_000u64, total_ms: 15_000u64, idle_ms: 10_000u64 })
+    let extra = extra_headers_of(p)
+    for (k, v) in extra { hdrs.push((k.clone(), v.clone())) }
+    let r2 = r
+    for (k, v) in hdrs {
+        let next = try { r2.clone().with_header(k, v)? } catch {
+            _ => r2.clone(),
+        }
+        r2 = next
+    }
+    r2
+}
+
 pub fn upstream_request(move p: ProviderRow, url: str, body: [u8]) -> http.ClientRequest {
     let r = http.ClientRequest.post(url).with_bytes_body(std.slice.to_vec(body))
     let hdrs: Vec<(str, str)> = [("Content-Type", "application/json")]
@@ -173,7 +204,7 @@ fn models_response() -> ModelsResp needs { sql.Db } fails { sql.Error } {
 
 // ---- entry from server.blood ----
 pub fn gateway(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs {
-    sql.Db, std.sys.Clock, http.PipeLane, http.Client, Xlate, Breaker,
+    sql.Db, std.sys.Clock, http.PipeLane, http.Client, Xlate, Breaker, ComboSteps,
 } fails { sql.Error, http.ClientError } {
     let rid = meta.route_id
     let key = bearer_key(req)
@@ -202,26 +233,185 @@ pub fn gateway(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs 
     if !acl_allows(acl, prov.id, combo_name, "llm") {
         return .Reply(json_err(403u16, "key not allowed for this provider or combo"))
     }
-    let url = join_upstream_url(prov.base_url.clone(), rid, prov.dialect.clone())
     let stream = body_stream(body)
-    // Cross-dialect: translate the request body here; the response is translated per-flight in Xlate
-    // (server.blood pipe_chunk). Same-dialect passes bytes through; Xlate still tracks usage tokens.
-    let dir: Dir = if prov.dialect == client_dialect { .Pass } else if client_dialect == "anthropic" { .O2C } else { .C2O }
-    let up = if dir is .Pass && up_model == model {
-        upstream_request(prov.clone(), url, body)
-    } else {
-        // translated, or same dialect but combo rewrote the model: rebuild the body
-        let parsed = jparse(body)
-        if parsed.is_null() { return .Reply(json_err(400u16, "invalid JSON body")) }
-        // .O2C = openai upstream, anthropic client -> anthropic request becomes openai; .C2O the reverse
-        let translated = if dir is .O2C { claude_to_openai_request(parsed, up_model, stream) } else if dir is .C2O { openai_to_claude_request(parsed, up_model, stream) } else { jput(parsed, "model", jstr(up_model.clone())) }
-        let tbody = jencode(translated)
-        upstream_request(prov.clone(), url, std.bytes.of_str(tbody).view_of())
+    let up = build_upstream(prov.clone(), up_model.clone(), model, client_dialect, rid, body, stream)
+    let flight = http.FlightId.new(meta.request_id).raw()
+    Xlate.begin(flight, dir_of(prov.dialect, client_dialect), stream, std.time.wall_ns() / 1_000_000_000i64, try { usage_row(key, k.name, model, rid, prov.clone())? } catch {
+        _ => return .Reply(json_err(500u16, "internal error")),
+    }, prov.id.clone())
+    // Combo: remember the remaining steps so ComboLane can retry when this upstream fails (5xx / dial error).
+    if combo_name != "" {
+        let done = combo_steps_after(combo_name, prov.id.clone(), up_model.clone(), model, rid, client_dialect, stream, key, k.name, acl.clone())?
+        if done.len() > 0u64 { ComboSteps.set(flight, done, std.slice.to_vec(body)) }
     }
-    let row = UsageRow {
-        id: 0i64, timestamp: now_iso()?, provider: prov.name, model, api_key: mask_key(key), api_key_name: k.name,
-        endpoint: upstream_path(rid, prov.dialect), prompt_tokens: 0i64, completion_tokens: 0i64, cost: 0.0, status: "ok",
-    }
-    Xlate.begin(http.FlightId.new(meta.request_id).raw(), dir, stream, std.time.wall_ns() / 1_000_000_000i64, row, prov.id.clone())
     .Pipe { upstream: up, flight: http.FlightId.new(meta.request_id) }
+}
+
+fn dir_of(upstream_dialect: str, client_dialect: str) -> Dir {
+    if upstream_dialect == client_dialect { .Pass } else if client_dialect == "anthropic" { .O2C } else { .C2O }
+}
+
+fn usage_row(key: str, key_name: str, model: str, rid: u32, move p: ProviderRow) -> UsageRow needs { sql.Db } fails { sql.Error } {
+    UsageRow {
+        id: 0i64, timestamp: now_iso()?, provider: p.name, model: model.clone(), api_key: mask_key(key), api_key_name: key_name.clone(),
+        endpoint: upstream_path(rid, p.dialect), prompt_tokens: 0i64, completion_tokens: 0i64, cost: 0.0, status: "ok",
+    }
+}
+
+// Cross-dialect: translate the request body here; the response is translated per-flight in Xlate
+// (server.blood pipe_chunk). Same-dialect passes bytes through; Xlate still tracks usage tokens.
+fn build_upstream(move p: ProviderRow, up_model: str, model: str, client_dialect: str, rid: u32, body: [u8], stream: bool) -> http.ClientRequest {
+    let url = join_upstream_url(p.base_url.clone(), rid, p.dialect.clone())
+    let dir = dir_of(p.dialect, client_dialect)
+    if dir is .Pass && up_model == model { return upstream_request(p, url, body) }
+    // translated, or same dialect but combo rewrote the model: rebuild the body
+    let parsed = jparse(body)
+    if parsed.is_null() { return upstream_request(p, url, body) }
+    // .O2C = openai upstream, anthropic client -> anthropic request becomes openai; .C2O the reverse
+    let translated = if dir is .O2C { claude_to_openai_request(parsed, up_model, stream) } else if dir is .C2O { openai_to_claude_request(parsed, up_model, stream) } else { jput(parsed, "model", jstr(up_model.clone())) }
+    upstream_request(p, url, std.bytes.of_str(jencode(translated)).view_of())
+}
+
+// Steps of combo `name` after (prov_id, up_model), in order. Skips providers the key's ACL forbids.
+fn combo_steps_after(name: str, prov_id: str, up_model: str, model: str, rid: u32, client_dialect: str, stream: bool, key: str, key_name: str, acl: Acl) -> Vec<ComboStep> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<ComboStep> = []
+    let c = match combo_get_by_name(name)? { .Some(c) => c, .None => return out }
+    let seen = false
+    for e in combo_entries(c) {
+        if !seen {
+            if e.provider_id == prov_id && e.model == up_model { seen = true }
+            continue
+        }
+        let p = match provider_get(e.provider_id.clone())? { .Some(p) => p, .None => continue }
+        if !acl_allows(acl.clone(), p.id, name, "llm") { continue }
+        out.push(ComboStep { prov: p, up_model: e.model.clone(), model: model.clone(), rid, client_dialect: client_dialect.clone(), stream, key: key.clone(), key_name: key_name.clone(), combo: name.clone() })
+    }
+    out
+}
+
+// ---- combo fallback state (per flight) ----
+// ponytail: whole request body copied per combo flight and kept until the flight ends; fine at dashboard
+// scale (bodies are small, flights short). If long combo streams with huge prompts hurt, store only the
+// translated per-step bodies or spill to a temp file.
+pub struct ComboStep { pub prov: ProviderRow, pub up_model: str, pub model: str, pub rid: u32, pub client_dialect: str, pub stream: bool, pub key: str, pub key_name: str, pub combo: str }
+
+pub shareable service ComboSteps {
+    fn set(flight: u64, move steps: Vec<ComboStep>, move body: Vec<u8>)
+    fn has(flight: u64) -> bool
+    // Pop the next step (and the request body). None when nothing left; the entry is removed then.
+    fn next(flight: u64) -> Option<(ComboStep, Vec<u8>)>
+    fn drop(flight: u64)
+}
+
+pub layer ComboSteps.Live(move st: std.sync.Mutex<std.Map<u64, (Vec<ComboStep>, Vec<u8>)>>): ComboSteps {
+    fn set(flight: u64, move steps: Vec<ComboStep>, move body: Vec<u8>) {
+        st.with { mut m => m.insert(flight, (steps, body)) }
+    }
+    fn has(flight: u64) -> bool {
+        st.with { m => m.contains(flight) }
+    }
+    fn next(flight: u64) -> Option<(ComboStep, Vec<u8>)> {
+        st.with { mut m =>
+            let cur = match m.get_cloned(flight) { .Some(v) => v, .None => return .None }
+            let (steps, body) = cur
+            if steps.len() == 0u64 { m.remove(flight); return .None }
+            let rest = steps.clone()
+            let s = try { rest.remove(0u64)? } catch {
+                _ => return .None,
+            }
+            if rest.len() == 0u64 { m.remove(flight) } else { m.insert(flight, (rest, body.clone())) }
+            .Some((s, body))
+        }
+    }
+    fn drop(flight: u64) {
+        st.with { mut m =>
+            let _ = m.remove(flight)
+        }
+    }
+}
+
+// ---- combo fallback ----
+// Wraps PipeLane.Live. When a combo flight's upstream answers >= 500 (or fails to connect) before any
+// byte reached the client, drop that head, close the upstream, and re-enqueue the next combo step on the
+// same connection. 4xx and the last step's error pass through verbatim like any other upstream error.
+// Only actions are inspected; everything else is forwarded to the inner lane unchanged.
+pub layer ComboLane: http.PipeLane needs { http.PipeLane, ComboSteps, Xlate, Breaker, sql.Db, std.sys.Clock } {
+    fn is_active() -> bool { http.PipeLane.is_active() }
+    fn claim_reactor(reactor_id: u64) -> bool { http.PipeLane.claim_reactor(reactor_id) }
+    fn release_reactor(reactor_id: u64, mut poll: std.sys.Poller) { http.PipeLane.release_reactor(reactor_id, mut poll) }
+    fn next_deadline_ns(reactor_id: u64) -> Option<u64> { http.PipeLane.next_deadline_ns(reactor_id) }
+    fn enqueue(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move upstream: http.ClientRequest, flight: http.FlightId, head_only: bool, minor: u8) -> bool {
+        http.PipeLane.enqueue(reactor_id, conn, meta, move upstream, flight, head_only, minor)
+    }
+    fn cancel(reactor_id: u64, conn: http.ConnId) { http.PipeLane.cancel(reactor_id, conn) }
+    fn step(reactor_id: u64, mut poll: std.sys.Poller, ready: [std.sys.PollEvent], now_ns: u64, mut out: Vec<http.PipeAction>) -> bool {
+        let more = http.PipeLane.step(reactor_id, mut poll, ready, now_ns, mut out)
+        // Failed combo heads to retry: (conn, meta, head_only, minor, upstream body still open?)
+        let retry: Vec<(http.ConnId, http.RequestMeta, bool, u8, bool)> = []
+        let kept: Vec<http.PipeAction> = []
+        let acts = std.mem.take<Vec<http.PipeAction>>(mut out)
+        while acts.len() > 0u64 {
+            let a = try { acts.remove(0u64)? } catch {
+                _ => break,
+            }
+            // (upstream body still open?, is this a combo flight with steps left?)
+            let fail = match a {
+                .OpenedHead { status, has_body, meta, .. } => if status >= 500u16 { Option<bool>.Some(ComboSteps.has(meta.request_id)) } else { Option<bool>.None },
+                .OpenFailed { meta, .. } => Option<bool>.Some(ComboSteps.has(meta.request_id)),
+                _ => Option<bool>.None,
+            }
+            match (move a, fail) {
+                (.OpenedHead { conn, meta, head_only, minor, has_body, .. }, .Some(true)) => {
+                    Breaker.record(Xlate.brk(meta.request_id), false)
+                    retry.push((conn, meta, head_only, minor, has_body))
+                },
+                (.OpenFailed { conn, meta, head_only, .. }, .Some(true)) => {
+                    Breaker.record(Xlate.brk(meta.request_id), false)
+                    retry.push((conn, meta, head_only, 0u8, false))
+                },
+                (a, _) => kept.push(a),
+            }
+        }
+        out = move kept
+        // step() has put the lane state back, so these are safe now: close the failed upstream leg, start the next step.
+        while retry.len() > 0u64 {
+            let (conn, meta, head_only, minor, has_body) = try { retry.remove(0u64)? } catch {
+                _ => break,
+            }
+            if has_body { http.PipeLane.finish_conn(reactor_id, mut poll, conn, true, now_ns) }
+            let flight = meta.request_id
+            match combo_advance(flight) {
+                .Some(up) => {
+                    if !http.PipeLane.enqueue(reactor_id, conn, meta, move up, http.FlightId.new(flight), head_only, minor) {
+                        out.push(.OpenFailed { conn, meta, status: 503u16, head_only })
+                    }
+                },
+                .None => out.push(.OpenFailed { conn, meta, status: 502u16, head_only }),
+            }
+        }
+        more
+    }
+    fn refill(reactor_id: u64, mut poll: std.sys.Poller, ready_conns: [http.ConnId], now_ns: u64, mut aborts: Vec<http.ConnId>) -> bool {
+        http.PipeLane.refill(reactor_id, mut poll, ready_conns, now_ns, mut aborts)
+    }
+    fn finish_conn(reactor_id: u64, mut poll: std.sys.Poller, conn: http.ConnId, abort: bool, now_ns: u64) {
+        http.PipeLane.finish_conn(reactor_id, mut poll, conn, abort, now_ns)
+    }
+}
+
+// Pop the next combo step for `flight`, re-point Xlate at it, and build its upstream request.
+fn combo_advance(flight: u64) -> Option<http.ClientRequest> needs { ComboSteps, Xlate, sql.Db, std.sys.Clock } {
+    let (s, body) = match ComboSteps.next(flight) { .Some(v) => v, .None => return .None }
+    let row = try { usage_row(s.key.clone(), s.key_name.clone(), s.model.clone(), s.rid, s.prov.clone())? } catch {
+        _ => return .None,
+    }
+    Xlate.retarget(flight, dir_of(s.prov.dialect, s.client_dialect), std.time.wall_ns() / 1_000_000_000i64, row, s.prov.id.clone())
+    .Some(build_upstream(s.prov.clone(), s.up_model.clone(), s.model.clone(), s.client_dialect.clone(), s.rid, body.view_of(), s.stream))
+}
+
+test "breaker_state: ok / failing / open" {
+    assert(breaker_state(0i64, 0i64, 100i64) == "ok")
+    assert(breaker_state(2i64, 0i64, 100i64) == "failing")
+    assert(breaker_state(3i64, 200i64, 100i64) == "open")
+    assert(breaker_state(3i64, 100i64, 100i64) == "failing")
 }

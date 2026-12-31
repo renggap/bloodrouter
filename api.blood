@@ -6,7 +6,8 @@ namespace bloodrouter
 pub struct IdResp { ok: bool, id: str }
 
 @derive(std.Json)
-pub struct ProviderList { items: Vec<ProviderRow> }
+// health: provider id -> breaker state (ok | failing | open)
+pub struct ProviderList { items: Vec<ProviderRow>, health: std.Map<str, str> }
 
 @derive(std.Json)
 pub struct KeyList { items: Vec<KeyRow> }
@@ -33,9 +34,85 @@ fn usage_page(req: http.Request) -> i64 {
 @derive(std.Json)
 pub struct IdReq { id: str = "" }
 
-pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+// POST /api/providers/toggle
+@derive(std.Json)
+pub struct ToggleReq { id: str = "", is_active: bool = true }
+
+// POST /api/providers/reorder: provider ids in routing order, most preferred first.
+@derive(std.Json)
+pub struct ReorderReq { ids: Vec<str> = [] }
+@derive(std.Json)
+pub struct TestResp { ok: bool, status: u16, ms: i64, message: str }
+// Plain strings, not ProviderRow: the edit form sends textarea text, which would not decode as the raw-JSON models/extra_headers columns.
+@derive(std.Json)
+struct TestReq { id: str = "", base_url: str = "", dialect: str = "", auth_header: str = "", api_key: str = "", extra_headers: str = "", proxy_url: str = "" }
+
+@derive(std.Json)
+pub struct OrderResp { ok: bool, priorities: Vec<ProviderPriority> }
+
+@derive(std.Json)
+pub struct ProviderPriority { id: str = "", priority: i64 = 0i64 }
+
+pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, Breaker, http.Client } fails { sql.Error, std.os.Errno } {
     let rid = meta.route_id
     let m = http.Request.method(req)
+    if rid == R_PROVIDER_TOGGLE {
+        let d: ToggleReq = try { req.json<ToggleReq>()? } catch {
+            _ => return json_err(400u16, "bad json"),
+        }
+        if d.id == "" { return json_err(400u16, "missing id") }
+        if provider_get(d.id.clone())? is .None { return json_err(404u16, "no such provider") }
+        provider_set_active(d.id.clone(), d.is_active)?
+        return http.Response.json(200u16, ToggleReq { id: d.id, is_active: d.is_active })
+    }
+    if rid == R_PROVIDER_REORDER {
+        let d: ReorderReq = try { req.json<ReorderReq>()? } catch {
+            _ => return json_err(400u16, "bad json"),
+        }
+        // Position 0 is the most preferred: priority = N, N-1, ... 1. Ids must exist so a stale list cannot
+        // resurrect a deleted provider; duplicates are ignored (first position wins).
+        let seen: Vec<str> = []
+        let out: Vec<ProviderPriority> = []
+        let n = d.ids.len()
+        for i in 0u64..n {
+            let id = d.ids[i].clone()
+            if seen.contains(id.clone()) { continue }
+            if provider_get(id.clone())? is .None { return json_err(404u16, "no such provider: ${id}") }
+            seen.push(id.clone())
+            let prio = (n - i).to_i64()
+            provider_set_priority(id.clone(), prio)?
+            out.push(ProviderPriority { id, priority: prio })
+        }
+        return http.Response.json(200u16, OrderResp { ok: true, priorities: out })
+    }
+    if rid == R_PROVIDER_TEST {
+        // Body = the edit form fields (id optional, api_key blank -> stored key). GET {base}/models with the provider's auth.
+        let d: TestReq = try { req.json<TestReq>()? } catch {
+            _ => return json_err(400u16, "bad json"),
+        }
+        if d.base_url == "" { return json_err(400u16, "base_url required") }
+        let api_key = d.api_key
+        if api_key == "" && d.id != "" {
+            match provider_get(d.id.clone())? { .Some(p) => { api_key = p.api_key }, .None => () }
+        }
+        if api_key == "" { return json_err(400u16, "api_key required") }
+        let r = ProviderRow { id: d.id, base_url: d.base_url, api_key, dialect: if d.dialect == "" { "openai" } else { d.dialect }, auth_header: if d.auth_header == "" { "bearer" } else { d.auth_header }, extra_headers: if d.extra_headers == "" { "{}" } else { d.extra_headers }, proxy_url: d.proxy_url, name: "", models: "[]", priority: 0i64, is_active: 1i64, kind: "llm", created_at: "", updated_at: "" }
+        let t0 = std.time.wall_ns()
+        let resp = try { http.Client.execute(models_probe(move r))? } catch {
+            e => return http.Response.json(200u16, TestResp { ok: false, status: 0u16, ms: (std.time.wall_ns() - t0) / 1_000_000i64, message: http.ClientError.describe(e) }),
+        }
+        let ms = (std.time.wall_ns() - t0) / 1_000_000i64
+        let st = resp.status
+        let text = try { resp.text()? } catch {
+            _ => "",
+        }
+        if st >= 200u16 && st < 300u16 {
+            let n = jitems(jparse(std.bytes.of_str(text))).len()
+            return http.Response.json(200u16, TestResp { ok: true, status: st, ms, message: if n > 0u64 { "ok: ${n} models listed" } else { "ok (empty model list)" } })
+        }
+        let brief = if text.len() > 200u64 { "${text[0u64..200u64]}..." } else { text }
+        return http.Response.json(200u16, TestResp { ok: false, status: st, ms, message: "HTTP ${st}: ${brief}" })
+    }
     if rid == R_API_USAGE {
         let page = if usage_page(req) > 0i64 { usage_page(req) } else { 1i64 }
         return http.Response.json(200u16, UsageResp { days: usage_totals_by_day()?, months: usage_totals_by_month(12i64)?, recent: usage_recent_page((page - 1i64) * USAGE_PAGE, USAGE_PAGE)?, total: usage_count()?, page })
@@ -45,10 +122,12 @@ pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { s
     if m == .Get {
         if res == 0u32 {
             let masked: Vec<ProviderRow> = []
+            let health: std.Map<str, str> = []
             for p in providers_list("llm")? {
+                health.insert(p.id.clone(), Breaker.state(p.id.clone()))
                 masked.push(ProviderRow { api_key: mask_key(p.api_key.clone()), ..p.clone() })
             }
-            return http.Response.json(200u16, ProviderList { items: masked })
+            return http.Response.json(200u16, ProviderList { items: masked, health })
         }
         if res == 1u32 { return http.Response.json(200u16, KeyList { items: keys_list()? }) }
         return http.Response.json(200u16, ComboList { items: combos_list()? })
@@ -107,6 +186,10 @@ pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { s
             }
             if r.name == "" || !jparse(std.bytes.of_str(r.models)).is_array() { return json_err(400u16, "name and models (JSON array) required") }
             if r.id == "" { r.id = "combo-${random_hex(6u64)?}" } else { r.created_at = combo_created_at(r.id.clone())? }
+            match combo_get_by_name(r.name.clone())? {
+                .Some(c) => if c.id != r.id { return json_err(409u16, "combo name already exists") },
+                .None => (),
+            }
             r.updated_at = now.clone()
             if r.created_at == "" { r.created_at = now }
             combo_save(move r.clone())?
