@@ -174,6 +174,7 @@ const R_PLUGINS: u32 = 38u32
 const R_PLUGIN_TOGGLE: u32 = 39u32
 const R_INDEX: u32 = 40u32
 const R_LOGO: u32 = 41u32
+const R_FAVICON: u32 = 42u32
 
 pub layer Api: http.Exchange needs {
     sql.Db, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, Auth, Xlate, Breaker, Restarter, DlOpts, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, http.Client, ComboSteps, ComboRR,
@@ -181,6 +182,7 @@ pub layer Api: http.Exchange needs {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_INDEX)?
         b.add(.Get, "/logo.svg", R_LOGO)?
+        b.add(.Get, "/favicon.ico", R_FAVICON)?
         b.add(.Post, "/api/providers/toggle", R_PROVIDER_TOGGLE)?
         b.add(.Post, "/api/providers/reorder", R_PROVIDER_REORDER)?
         b.add(.Post, "/api/providers/test", R_PROVIDER_TEST)?
@@ -215,6 +217,7 @@ pub layer Api: http.Exchange needs {
         let rid = meta.route_id
         if rid == R_INDEX { return .Reply(index_html()) }
         if rid == R_LOGO { return .Reply(logo_svg()) }
+        if rid == R_FAVICON { return .Reply(favicon_ico()) }
         if rid == R_READY {
             let setup = try { has_password()? } catch {
                 _ => false,
