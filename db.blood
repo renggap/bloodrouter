@@ -142,10 +142,6 @@ pub fn kv_set_if_absent(scope: str, key: str, value: str) -> bool needs { sql.Db
     n > 0i64
 }
 
-pub fn kv_del(scope: str, key: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("DELETE FROM kv WHERE scope = ? AND key = ?", [sql.text(scope), sql.text(key)])?
-}
-
 // ---- providers ----
 pub fn providers_list(kind: str) -> Vec<ProviderRow> needs { sql.Db } fails { sql.Error } {
     sql.query_as<ProviderRow>("SELECT * FROM providers WHERE kind = ? ORDER BY priority DESC, name ASC", [sql.text(kind)])?
@@ -280,7 +276,3 @@ pub fn usage_totals_by_month(months: i64) -> Vec<KvRow> needs { sql.Db } fails {
     )?
 }
 
-pub fn request_detail_add(id: str, ts: str, provider: str, model: str, api_key: str, status: str, data: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("INSERT INTO request_details (id, timestamp, provider, model, api_key, status, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        [sql.text(id), sql.text(ts), sql.text(provider), sql.text(model), sql.text(api_key), sql.text(status), sql.text(data)])?
-}

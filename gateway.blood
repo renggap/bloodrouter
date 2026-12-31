@@ -7,27 +7,6 @@ fn bearer_key(req: http.Request) -> str {
     if b.starts_with("br-") { b } else { "" }
 }
 
-// Extract "model" and "stream" from a JSON request body without a schema.
-fn body_model(body: [u8]) -> str {
-    let v = try { std.json.decode_value_bytes(body, 32u64)? } catch {
-        _ => return "",
-    }
-    let m = try { v.get("model")? } catch {
-        _ => return "",
-    }
-    m.as_str() ?? ""
-}
-
-fn body_stream(body: [u8]) -> bool {
-    let v = try { std.json.decode_value_bytes(body, 32u64)? } catch {
-        _ => return false,
-    }
-    let s = try { v.get("stream")? } catch {
-        _ => return false,
-    }
-    s.as_bool() ?? false
-}
-
 fn models_of(p: ProviderRow) -> Vec<str> {
     try { std.json.decode<Vec<str>>(p.models)? } catch {
         _ => [],
@@ -103,7 +82,7 @@ fn pick_provider(model: str) -> Option<(ProviderRow, str, str)> needs { sql.Db, 
             let cname = c.name.clone()
             // fallback: as listed. round-robin / weighted: chosen step first, rest in list order (wrapping),
             // so the remaining steps are still the fallback order for ComboLane.
-            let entries = if c.kind == "round-robin" || c.kind == "weighted" { combo_rotate(cname.clone(), combo_entries(c.clone()))? } else { combo_entries(c.clone()) }
+            let entries = if c.kind == "round-robin" || c.kind == "weighted" { combo_rotate(cname.clone(), combo_entries(c.clone())) } else { combo_entries(c.clone()) }
             for e in entries {
                 let p = provider_get(e.provider_id.clone())?
                 if p is .None { continue }
@@ -171,7 +150,7 @@ pub fn combo_pick(weights: Vec<i64>, cw: Vec<i64>) -> (u64, Vec<i64>) {
 // Rotate `entries` so the picked step is first; the rest follow in list order (wrapping) and stay the
 // fallback chain for ComboLane. An ineligible step still consumes its turn (counter advanced above).
 // ponytail: one in-memory state per combo name, resets on restart; persist in kv if fairness across restarts matters.
-fn combo_rotate(name: str, entries: Vec<ComboEntry>) -> Vec<ComboEntry> needs { ComboTurn } fails { std.os.Errno } {
+fn combo_rotate(name: str, entries: Vec<ComboEntry>) -> Vec<ComboEntry> needs { ComboTurn } {
     let weights: Vec<i64> = []
     for e in entries.clone() { weights.push(e.weight) }
     let (start, _) = ComboTurn.pick(name, weights)
@@ -297,8 +276,8 @@ fn models_response() -> ModelsResp needs { sql.Db } fails { sql.Error } {
 
 // ---- entry from server.blood ----
 pub fn gateway(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs {
-    sql.Db, std.sys.Clock, http.PipeLane, http.Client, Xlate, Breaker, ComboSteps, ComboTurn,
-} fails { sql.Error, http.ClientError } {
+    sql.Db, std.sys.Clock, Xlate, Breaker, ComboSteps, ComboTurn,
+} fails { sql.Error } {
     let rid = meta.route_id
     let key = bearer_key(req)
     if key == "" { return .Reply(json_err(401u16, "missing or invalid API key")) }
@@ -314,13 +293,15 @@ pub fn gateway(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs 
         return .Reply(json_err(501u16, "responses endpoint not implemented"))
     }
     let body = req.body_bytes()
-    if jparse(body).is_null() { return .Reply(json_err(400u16, "invalid JSON body")) }
-    let model = body_model(body)
+    // Parsed once; plugins, model/stream lookup, translation and combo retries all reuse this tree.
+    let parsed = jparse(body)
+    if parsed.is_null() { return .Reply(json_err(400u16, "invalid JSON body")) }
+    let model = jstr_of(jget(parsed, "model"))
     let client_dialect = if rid == R_V1_MESSAGES { "anthropic" } else { "openai" }
     // Plugins (dashboard toggles) are applied once, here, so pass-through, translation and combo
     // retries all see the same body: skill text into the system prompt, then Loop Guard.
-    let body: [u8] = try { std.bytes.of_str(jencode(plugins_apply(jparse(body), client_dialect)?)).view_of() } catch {
-        _ => body,
+    let parsed = try { plugins_apply(parsed.clone(), client_dialect)? } catch {
+        _ => parsed,
     }
     let p = try { pick_provider(model)? } catch {
         _ => return .Reply(json_err(503u16, "no provider available")),
@@ -331,8 +312,8 @@ pub fn gateway(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs 
     if !acl_allows(acl, prov.id, combo_name, "llm") {
         return .Reply(json_err(403u16, "key not allowed for this provider or combo"))
     }
-    let stream = body_stream(body)
-    let up = build_upstream(prov.clone(), up_model.clone(), model, client_dialect, rid, body, stream)
+    let stream = jbool_of(jget(parsed, "stream"))
+    let up = build_upstream(prov.clone(), up_model.clone(), model, client_dialect, rid, parsed.clone(), stream)
     let flight = http.FlightId.new(meta.request_id).raw()
     Xlate.begin(flight, dir_of(prov.dialect, client_dialect), stream, std.time.wall_ns() / 1_000_000_000i64, try { usage_row(key, k.name, model, rid, prov.clone())? } catch {
         _ => return .Reply(json_err(500u16, "internal error")),
@@ -340,7 +321,7 @@ pub fn gateway(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs 
     // Combo: remember the remaining steps so ComboLane can retry when this upstream fails (5xx / dial error).
     if combo_name != "" {
         let done = combo_steps_after(combo_name, prov.id.clone(), up_model.clone(), model, rid, client_dialect, stream, key, k.name, acl.clone())?
-        if done.len() > 0u64 { ComboSteps.set(flight, done, std.slice.to_vec(body)) }
+        if done.len() > 0u64 { ComboSteps.set(flight, done, std.slice.to_vec(std.bytes.of_str(jencode(parsed)).view_of())) }
     }
     .Pipe { upstream: up, flight: http.FlightId.new(meta.request_id) }
 }
@@ -358,13 +339,11 @@ fn usage_row(key: str, key_name: str, model: str, rid: u32, move p: ProviderRow)
 
 // Cross-dialect: translate the request body here; the response is translated per-flight in Xlate
 // (server.blood pipe_chunk). Same-dialect passes bytes through; Xlate still tracks usage tokens.
-fn build_upstream(move p: ProviderRow, up_model: str, model: str, client_dialect: str, rid: u32, body: [u8], stream: bool) -> http.ClientRequest {
+fn build_upstream(move p: ProviderRow, up_model: str, model: str, client_dialect: str, rid: u32, move parsed: std.json.Value, stream: bool) -> http.ClientRequest {
     let url = join_upstream_url(p.base_url.clone(), rid, p.dialect.clone())
     let dir = dir_of(p.dialect, client_dialect)
-    if dir is .Pass && up_model == model { return upstream_request(p, url, body) }
-    // translated, or same dialect but combo rewrote the model: rebuild the body
-    let parsed = jparse(body)
-    if parsed.is_null() { return upstream_request(p, url, body) }
+    if dir is .Pass && up_model == model { return upstream_request(p, url, std.bytes.of_str(jencode(parsed)).view_of()) }
+    // translated, or same dialect but combo rewrote the model: rebuild the body from the parsed tree
     // .O2C = openai upstream, anthropic client -> anthropic request becomes openai; .C2O the reverse
     let translated = if dir is .O2C { claude_to_openai_request(parsed, up_model, stream) } else if dir is .C2O { openai_to_claude_request(parsed, up_model, stream) } else { jput(parsed, "model", jstr(up_model.clone())) }
     upstream_request(p, url, std.bytes.of_str(jencode(translated)).view_of())
@@ -410,14 +389,14 @@ pub layer ComboSteps.Live(move st: std.sync.Mutex<std.Map<u64, (Vec<ComboStep>, 
     }
     fn next(flight: u64) -> Option<(ComboStep, Vec<u8>)> {
         st.with { mut m =>
-            let cur = match m.get_cloned(flight) { .Some(v) => v, .None => return .None }
-            let (steps, body) = cur
-            if steps.len() == 0u64 { m.remove(flight); return .None }
+            // take the whole entry: no clone of the steps or the request body
+            let (steps, body) = match m.remove(flight) { .Some(v) => v, .None => return .None }
+            if steps.len() == 0u64 { return .None }
             let rest = steps.clone()
             let s = try { rest.remove(0u64)? } catch {
                 _ => return .None,
             }
-            if rest.len() == 0u64 { m.remove(flight) } else { m.insert(flight, (rest, body.clone())) }
+            if rest.len() > 0u64 { m.insert(flight, (rest, body.clone())) }
             .Some((s, body))
         }
     }
@@ -448,10 +427,7 @@ pub layer ComboLane: http.PipeLane needs { http.PipeLane, ComboSteps, Xlate, Bre
         let retry: Vec<(http.ConnId, http.RequestMeta, bool, u8, bool)> = []
         let kept: Vec<http.PipeAction> = []
         let acts = std.mem.take<Vec<http.PipeAction>>(mut out)
-        while acts.len() > 0u64 {
-            let a = try { acts.remove(0u64)? } catch {
-                _ => break,
-            }
+        for a in move acts {
             // (upstream body still open?, is this a combo flight with steps left?)
             let fail = match a {
                 .OpenedHead { status, has_body, meta, .. } => if status >= 500u16 { Option<bool>.Some(ComboSteps.has(meta.request_id)) } else { Option<bool>.None },
@@ -472,10 +448,7 @@ pub layer ComboLane: http.PipeLane needs { http.PipeLane, ComboSteps, Xlate, Bre
         }
         out = move kept
         // step() has put the lane state back, so these are safe now: close the failed upstream leg, start the next step.
-        while retry.len() > 0u64 {
-            let (conn, meta, head_only, minor, has_body) = try { retry.remove(0u64)? } catch {
-                _ => break,
-            }
+        for (conn, meta, head_only, minor, has_body) in move retry {
             if has_body { http.PipeLane.finish_conn(reactor_id, mut poll, conn, true, now_ns) }
             let flight = meta.request_id
             match combo_advance(flight) {
@@ -504,7 +477,47 @@ fn combo_advance(flight: u64) -> Option<http.ClientRequest> needs { ComboSteps, 
         _ => return .None,
     }
     Xlate.retarget(flight, dir_of(s.prov.dialect, s.client_dialect), std.time.wall_ns() / 1_000_000_000i64, row, s.prov.id.clone())
-    .Some(build_upstream(s.prov.clone(), s.up_model.clone(), s.model.clone(), s.client_dialect.clone(), s.rid, body.view_of(), s.stream))
+    .Some(build_upstream(s.prov.clone(), s.up_model.clone(), s.model.clone(), s.client_dialect.clone(), s.rid, jparse(body.view_of()), s.stream))
+}
+
+test "join_upstream_url: never doubles /v1, strips trailing slashes, keeps /v2../v4 bases" {
+    let bases = ["https://api.x.com", "https://api.x.com/", "https://api.x.com/v1", "https://api.x.com/v1/", "https://api.x.com/v2", "https://api.x.com/v3", "https://api.x.com/v4", "https://api.x.com/api", "https://api.x.com/openai/deployments"]
+    for b in bases {
+        let o = join_upstream_url(b, R_V1_CHAT, "openai")
+        let c = join_upstream_url(b, R_V1_MESSAGES, "anthropic")
+        let m = join_upstream_url(b, R_V1_MODELS, "openai")
+        assert !o.contains("/v1/v1") && !c.contains("/v1/v1") && !m.contains("/v1/v1")
+        assert !o.contains("//v") && !c.contains("//v") && !m.contains("//v")
+        assert o.ends_with("/chat/completions") && c.ends_with("/messages") && m.ends_with("/models")
+        assert !o.ends_with("//") && !c.ends_with("//")
+        if b.ends_with("/v1") { assert o == "https://api.x.com/v1/chat/completions" && c == "https://api.x.com/v1/messages" }
+        if b == "https://api.x.com" || b == "https://api.x.com/" { assert o == "https://api.x.com/v1/chat/completions" }
+    }
+}
+
+test "split_pin: first slash splits, name and model non-empty, round-trips" {
+    for m in ["Mock/mock-1", "a/b/c", "x/y", "Provider With Spaces/model:v2"] {
+        let (n, mm) = match split_pin(m) { .Some(v) => v, .None => ("", "") }
+        if n == "" || mm == "" { std.test.fail_msg("empty part for ${m}") }
+        assert "${n}/${mm}" == m
+    }
+    for bad in ["mock-1", "/x", "/", ""] { match split_pin(bad) { .None => (), .Some(_) => std.test.fail_msg("pinned: ${bad}") } }
+}
+
+test "combo_pick property: over k*total turns each entry is picked exactly k*weight times" {
+    let w: Vec<i64> = [1i64, 3i64, 2i64]
+    let total: i64 = 6i64
+    let cw: Vec<i64> = []
+    let counts: Vec<i64> = [0i64, 0i64, 0i64]
+    for _ in 0u64..36u64 {
+        let (i, next) = combo_pick(w.clone(), cw.clone())
+        if i >= counts.len() { std.test.fail_msg("index out of range") }
+        cw = next
+        counts[i] = counts[i] + 1i64
+    }
+    assert counts[0u64] == 6i64 && counts[1u64] == 18i64 && counts[2u64] == 12i64
+    // current weights stay bounded by total (smooth WRR invariant)
+    for c in cw.clone() { assert c <= total && c >= 0i64 }
 }
 
 test "breaker_state: ok / failing / open" {

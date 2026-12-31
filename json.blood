@@ -68,10 +68,6 @@ pub fn jat(v: std.json.Value, i: u64) -> std.json.Value {
 pub fn jstr_of(v: std.json.Value) -> str { v.as_str() ?? "" }
 pub fn jint_of(v: std.json.Value) -> i64 { v.as_i64() ?? 0i64 }
 pub fn jbool_of(v: std.json.Value) -> bool { v.as_bool() ?? false }
-pub fn jnum_of(v: std.json.Value) -> std.json.Value {
-    if v.is_number() { v } else { jint(0i64) }
-}
-
 // Iterate a Value list: returns owned clones (Value is a tree; callers need owned blocks to build output).
 pub fn jitems(v: std.json.Value) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
@@ -102,6 +98,23 @@ pub fn jparse(bytes: [u8]) -> std.json.Value {
     try { std.json.Value.parse_bytes(bytes)? } catch {
         _ => .Null,
     }
+}
+
+test "jset property: replacing a key never duplicates it; jget sees the newest value" {
+    let o = jput(jput(jput(jobj(), "model", jstr("a")), "stream", jint(1i64)), "x", jstr("keep"))
+    let o = jset(jset(o, "model", jstr("b")), "stream", .Bool { value: true })
+    let o = jset(o, "model", jstr("c"))
+    let e = jencode(o)
+    for k in ["\"model\"", "\"stream\"", "\"x\""] {
+        let n = e.len() - e.replace(k, "").len()
+        assert n == k.len()
+    }
+    assert jstr_of(jget(o, "model")) == "c"
+    assert jbool_of(jget(o, "stream"))
+    assert jstr_of(jget(o, "x")) == "keep"
+    assert !e.contains("\"a\"") && !e.contains("\"b\"")
+    // setting on a non-object leaves it untouched
+    assert jencode(jset(jstr("s"), "k", jint(1i64))) == "\"s\""
 }
 
 test "json helpers" {

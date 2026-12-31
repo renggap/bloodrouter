@@ -12,6 +12,7 @@ pub struct Flight {
     c2o: C2OState,
     o2c: O2CState,
     pending: str,
+    tail: Vec<u8>,   // passthrough stream: capped raw tail for the final usage line
     body: Vec<u8>,
     out: Vec<u8>,
     row: UsageRow,
@@ -37,7 +38,7 @@ pub shareable service Xlate {
 pub layer Xlate.Live(move st: std.sync.Mutex<std.Map<u64, Flight>>): Xlate {
     fn begin(flight: u64, move dir: Dir, stream: bool, created: i64, move row: UsageRow, brk: str) {
         st.with { mut m =>
-            m.insert(flight, Flight { dir, stream, c2o: c2o_new(created), o2c: o2c_new(), pending: "", body: [], out: [], row, status: 0u16, brk: brk.clone() })
+            m.insert(flight, Flight { dir, stream, c2o: c2o_new(created), o2c: o2c_new(), pending: "", tail: [], body: [], out: [], row, status: 0u16, brk: brk.clone() })
         }
     }
     fn has(flight: u64) -> bool {
@@ -50,16 +51,14 @@ pub layer Xlate.Live(move st: std.sync.Mutex<std.Map<u64, Flight>>): Xlate {
     }
     fn set_status(flight: u64, status: u16) {
         st.with { mut m =>
-            match m.get_view(flight) { .Some(_) => (), .None => return }
-            let f = match m.get_cloned(flight) { .Some(v) => v, .None => return }
-            let f = Flight { status, ..f }
-            m.insert(flight, f)
+            // take, patch, put back: no clone of the flight (body buffer + row) on the hot path
+            match m.remove(flight) { .None => (), .Some(f) => m.insert(flight, Flight { status, ..f }) }
         }
     }
     fn retarget(flight: u64, move dir: Dir, created: i64, move row: UsageRow, brk: str) {
         st.with { mut m =>
             let stream = match m.get_view(flight) { .Some(f) => f.stream, .None => return }
-            m.insert(flight, Flight { dir, stream, c2o: c2o_new(created), o2c: o2c_new(), pending: "", body: [], out: [], row, status: 0u16, brk: brk.clone() })
+            m.insert(flight, Flight { dir, stream, c2o: c2o_new(created), o2c: o2c_new(), pending: "", tail: [], body: [], out: [], row, status: 0u16, brk: brk.clone() })
         }
     }
     fn brk(flight: u64) -> str {
@@ -95,7 +94,7 @@ fn xlate_tokens(f: Flight) -> (i64, i64) {
     if f.dir is .O2C { return (f.o2c.in_tok, f.o2c.out_tok) }
     if f.dir is .C2O { return (f.c2o.in_tok, f.c2o.out_tok) }
     // passthrough: non-stream body, or the last SSE data line that carries usage
-    let u = if f.stream { pass_stream_usage(f.pending) } else { jget(jparse(f.body.view_of()), "usage") }
+    let u = if f.stream { pass_stream_usage(std.text.from_utf8_lossy(f.tail.view_of())) } else { jget(jparse(f.body.view_of()), "usage") }
     let pin = jint_of(jget(u, "prompt_tokens"))
     let pout = jint_of(jget(u, "completion_tokens"))
     let cin = jint_of(jget(u, "input_tokens"))
@@ -117,7 +116,7 @@ fn pass_stream_usage(text: str) -> std.json.Value {
 
 // Body of chunk() once we know the flight exists (take, transform, put back).
 fn xlate_chunk(mut m: std.Map<u64, Flight>, flight: u64, data: [u8], done: bool) -> Vec<u8> {
-    let f = match m.get_cloned(flight) { .Some(v) => v, .None => return std.slice.to_vec(data) }
+    let f = match m.remove(flight) { .Some(v) => v, .None => return std.slice.to_vec(data) }
     // Upstream error bodies (>= 400) pass through verbatim in the upstream dialect.
     let f = if f.status >= 400u16 {
         Flight { out: std.slice.to_vec(data), ..f }
@@ -127,7 +126,7 @@ fn xlate_chunk(mut m: std.Map<u64, Flight>, flight: u64, data: [u8], done: bool)
             .O2C | .C2O => if f.stream { xlate_stream(f, data, done) } else { xlate_body(f, data, done) },
         }
     }
-    let out = std.slice.to_vec(f.out.view_of())
+    let out = std.mem.take<Vec<u8>>(mut f.out)
     // keep the flight until finish() so the usage row survives; body growth is bounded by upstream response size
     m.insert(flight, f)
     out
@@ -145,84 +144,129 @@ fn xlate_pass(move f: Flight, data: [u8]) -> Flight {
         let body = push_all(move f.body, data)
         return Flight { body, ..f }
     }
-    // stream: keep only the tail (last ~8 KB, aligned to a UTF-8 char boundary) so the final usage chunk is in memory at the end
-    let text = std.text.from_utf8_lossy(data)
-    let tail = "${f.pending}${text}"
-    let tail = if tail.len() > 8192u64 {
-        let start = tail.len() - 8192u64
-        while start < tail.len() && (tail.byte(start) & 0xC0u8) == 0x80u8 {
-            start = start + 1u64
-        }
-        tail[start..tail.len()].clone()
+    // stream: keep only a tail (capped) so the final usage chunk is still in memory at the end.
+    // Hysteresis on a Vec: grow to 2*PASS_TAIL, then move the last PASS_TAIL bytes to the front. A str concat per
+    // chunk is O(cap) per byte (1-byte chunks on a 9 KB stream cost 6 ms of memcpy before this); this is O(1) amortized.
+    let tail = push_all(move f.tail, data)
+    let tail = if tail.len() > PASS_TAIL * 2u64 {
+        tail.copy_within(0u64, tail.len() - PASS_TAIL, PASS_TAIL)
+        tail.truncate(PASS_TAIL)
+        tail
     } else { tail }
-    Flight { pending: tail, ..f }
+    Flight { tail, ..f }
 }
+
+const PASS_TAIL: u64 = 8192u64
 
 // xlate_stream/xlate_body take the flight by value, fill `out`, return it.
 
 
 // Streaming: line-buffer SSE, feed each complete `data:` line to the state machine, emit translated SSE.
+// Each direction's loop lives in its own fn so the live state moves in and out (a loop init `st = f.o2c`
+// borrows the field, which forced a clone per chunk before); output accumulates in a Vec (a str concat
+// per line is O(n^2) in lines per chunk).
 fn xlate_stream(move f: Flight, data: [u8], done: bool) -> Flight {
     let text = std.text.from_utf8_lossy(data)
     let buf = "${f.pending}${text}"
     let (lines, rest) = sse_data_lines(buf)
-    let f = Flight { pending: rest, ..move f }
-    let dir = f.dir.clone()
-    let (o2c, c2o, out) = loop (i: u64 = 0u64, o2c: O2CState = f.o2c.clone(), c2o: C2OState = f.c2o.clone(), out: str = "") {
-        if i >= lines.len() { break (o2c, c2o, out) }
-        let line = lines[i].clone()
-        if line == "[DONE]" { continue(i + 1u64, o2c, c2o, out) }
-        let ev = jparse(std.bytes.of_str(line))
-        if ev.is_null() { continue(i + 1u64, o2c, c2o, out) }
-        if dir is .O2C {
-            let (st2, txt) = o2c_step(o2c, ev)
-            continue(i + 1u64, st2, c2o, "${out}${txt}")
-        }
-        let (st2, txt) = c2o_step(c2o, ev)
-        continue(i + 1u64, o2c, st2, "${out}${txt}")
+    // Destructure once: the checker rejects `..move f` after a field was moved out of `f` in an else-branch.
+    let Flight { dir, stream, c2o, o2c, pending: _, tail, body, row, status, brk, out: _ } = move f
+    if dir is .O2C {
+        let (o2c, out) = o2c_lines(o2c, lines, [])
+        // Upstream ended without a terminal event: close the client stream anyway.
+        let (o2c, out) = if done {
+            let (o2c, txt) = o2c_flush_line(o2c, rest)
+            out.push_bytes(std.bytes.of_str(txt).view_of())
+            let (o2c, txt) = o2c_finish(o2c)
+            out.push_bytes(std.bytes.of_str(txt).view_of())
+            (o2c, out)
+        } else { (o2c, out) }
+        Flight { dir, stream, c2o, o2c, pending: rest.clone(), tail, body, row, status, brk, out }
+    } else {
+        let (c2o, out) = c2o_lines(c2o, lines, [])
+        // Upstream ended without a terminal event: close the client stream anyway (flush, then message_stop).
+        let (c2o, out) = if done {
+            let (c2o, txt) = c2o_flush_line(c2o, rest)
+            out.push_bytes(std.bytes.of_str(txt).view_of())
+            (c2o, out)
+        } else { (c2o, out) }
+        // c2o_finish only emits message_stop; mark done so a repeated done-chunk stays silent
+        let (c2o, out) = if done && !c2o.done {
+            out.push_bytes(std.bytes.of_str(c2o_finish(c2o.clone())).view_of())
+            (C2OState { done: true, ..c2o }, out)
+        } else { (c2o, out) }
+        Flight { dir, stream, c2o, o2c, pending: rest.clone(), tail, body, row, status, brk, out }
     }
-    let f = Flight { o2c, c2o, ..move f }
-    // Upstream ended without a terminal event: close the client stream anyway.
-    let out = if done && f.pending != "" { "${out}${xlate_flush(f)}" } else { out }
-    let out = if done && f.dir is .O2C { "${out}${o2c_finish(f.o2c.clone())}" } else { out }
-    let out = if done && f.dir is .C2O && !f.c2o.done { "${out}${c2o_finish(f.c2o.clone())}" } else { out }
-    Flight { out: std.bytes.of_str(out), ..f }
 }
 
-// Last unterminated line at stream end.
-fn xlate_flush(f: Flight) -> str {
-    let line = f.pending.trim()
-    if !line.starts_with("data:") { return "" }
+fn o2c_lines(move o2c: O2CState, lines: Vec<str>, move out: Vec<u8>) -> (O2CState, Vec<u8>) {
+    let (o2c, out) = loop (i: u64 = 0u64, o2c: O2CState = o2c, out: Vec<u8> = out) {
+        if i >= lines.len() { break (o2c, out) }
+        let line = lines[i].clone()
+        if line != "[DONE]" {
+            let ev = jparse(std.bytes.of_str(line))
+            if !ev.is_null() {
+                let (st2, txt) = o2c_step(o2c, ev)
+                out.push_bytes(std.bytes.of_str(txt).view_of())
+                continue(i + 1u64, st2, out)
+            }
+        }
+        continue(i + 1u64, o2c, out)
+    }
+    (o2c, out)
+}
+
+fn c2o_lines(move c2o: C2OState, lines: Vec<str>, move out: Vec<u8>) -> (C2OState, Vec<u8>) {
+    let (c2o, out) = loop (i: u64 = 0u64, c2o: C2OState = c2o, out: Vec<u8> = out) {
+        if i >= lines.len() { break (c2o, out) }
+        let line = lines[i].clone()
+        if line != "[DONE]" {
+            let ev = jparse(std.bytes.of_str(line))
+            if !ev.is_null() {
+                let (st2, txt) = c2o_step(c2o, ev)
+                out.push_bytes(std.bytes.of_str(txt).view_of())
+                continue(i + 1u64, st2, out)
+            }
+        }
+        continue(i + 1u64, c2o, out)
+    }
+    (c2o, out)
+}
+
+// Last unterminated line at stream end (no trailing newline): feed it to the state machine once.
+fn o2c_flush_line(move st: O2CState, pending: str) -> (O2CState, str) {
+    match pending_data_event(pending) { .None => (st, ""), .Some(ev) => o2c_step(st, ev) }
+}
+fn c2o_flush_line(move st: C2OState, pending: str) -> (C2OState, str) {
+    match pending_data_event(pending) { .None => (st, ""), .Some(ev) => c2o_step(st, ev) }
+}
+// `data:` payload of an unterminated SSE line, as JSON, if it is one.
+fn pending_data_event(pending: str) -> Option<std.json.Value> {
+    let line = pending.trim()
+    if !line.starts_with("data:") { return .None }
     let payload = std.text.trim(line[5u64..line.len()])
     let ev = jparse(std.bytes.of_str(payload))
-    if ev.is_null() { return "" }
-    if f.dir is .O2C {
-        let (_, txt) = o2c_step(f.o2c.clone(), ev)
-        txt
-    } else {
-        let (_, txt) = c2o_step(f.c2o.clone(), ev)
-        txt
-    }
+    if ev.is_null() { .None } else { .Some(ev) }
 }
 
+// Stream ended. If no finish_reason was ever seen, synthesize "stop"; otherwise flush the held finish.
 fn c2o_finish(st: C2OState) -> str {
     let (_, txt) = c2o_step(st.clone(), jput(jobj(), "type", jstr("message_stop")))
     txt
 }
 
 // Stream ended. If no finish_reason was ever seen, synthesize "stop"; otherwise flush the held finish.
-fn o2c_finish(move st: O2CState) -> str {
-    if st.done { return "" }
+fn o2c_finish(move st: O2CState) -> (O2CState, str) {
+    if st.done { return (st, "") }
     if st.finish == "" {
         let choice = jput(jput(jobj(), "index", jint(0i64)), "delta", jobj())
         let choice = jput(choice, "finish_reason", jstr("stop"))
         let chunk = jput(jobj(), "choices", jarr_push(jarr(), choice))
         let (st2, txt) = o2c_step(st, chunk)
-        let (_, txt2) = o2c_end(st2)
-        return "${txt}${txt2}"
+        let (st3, txt2) = o2c_end(st2)
+        return (st3, "${txt}${txt2}")
     }
-    let (_, txt) = o2c_end(st)
-    txt
+    o2c_end(st)
 }
 
 // Non-stream: buffer whole body, translate once at done.
@@ -266,6 +310,51 @@ test "xlate passthrough counts tokens" {
     }
 }
 
+// Property: pass-through stream output and scraped usage are independent of how the bytes are chunked,
+// and the retained tail never exceeds 2*PASS_TAIL (the 1-byte-chunk case used to be O(n^2) in concat).
+test "xlate passthrough: chunking-invariant output + usage, tail capped" {
+    let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
+    let sse = std.text.repeat("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"finish_reason\":null}]}\n\n", 400u64)
+    let sse = "${sse}data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"
+    let bytes = std.bytes.of_str(sse)
+    provide { Xlate.Live(move st) } {
+        Xlate.begin(11u64, .Pass, true, 100i64, row(), "prov")
+        let whole = Xlate.chunk(11u64, bytes.view_of(), true)
+        let (r1, _, _) = got(Xlate.finish(11u64))
+        // 1-byte chunks, then pseudo-random 1..=37-byte chunks (LCG), each must equal the whole-stream result
+        Xlate.begin(12u64, .Pass, true, 100i64, row(), "prov")
+        let got_bytes: Vec<u8> = []
+        for i in 0u64..bytes.len() { got_bytes.push_bytes(bytes[i..i + 1u64]) }
+        let out = Xlate.chunk(12u64, got_bytes.view_of(), true)
+        assert std.text.from_utf8_lossy(out.view_of()) == std.text.from_utf8_lossy(whole.view_of())
+        let (r2, _, _) = got(Xlate.finish(12u64))
+        assert r2.prompt_tokens == r1.prompt_tokens && r2.completion_tokens == r1.completion_tokens
+        if r2.prompt_tokens != 3i64 || r2.completion_tokens != 4i64 { std.test.fail_msg("usage lost: ${r2.prompt_tokens}/${r2.completion_tokens}") }
+        Xlate.begin(13u64, .Pass, true, 100i64, row(), "prov")
+        let seed: u64 = 12345u64
+        let pos: u64 = 0u64
+        let out: Vec<u8> = []
+        while pos < bytes.len() {
+            seed = (seed * 1103515245u64 + 12345u64) % (1u64 << 31u64)
+            let n = 1u64 + seed % 37u64
+            let n = if pos + n > bytes.len() { bytes.len() - pos } else { n }
+            out.push_bytes(Xlate.chunk(13u64, bytes[pos..pos + n].clone(), pos + n == bytes.len()).view_of())
+            pos = pos + n
+        }
+        assert std.text.from_utf8_lossy(out.view_of()) == std.text.from_utf8_lossy(whole.view_of())
+        let (r3, _, _) = got(Xlate.finish(13u64))
+        assert r3.prompt_tokens == 3i64 && r3.completion_tokens == 4i64
+    }
+    // tail cap: feed 1-byte chunks directly through xlate_pass and check the invariant after every chunk
+    let f = Flight { dir: .Pass, stream: true, c2o: c2o_new(1i64), o2c: o2c_new(), pending: "", tail: [], body: [], out: [], row: row(), status: 200u16, brk: "p" }
+    let f = f
+    for i in 0u64..(PASS_TAIL * 6u64) {
+        f = xlate_pass(f, [65u8])
+        assert f.tail.len() <= PASS_TAIL * 2u64
+    }
+    assert f.tail.len() >= PASS_TAIL
+}
+
 test "xlate stream anthropic client" {
     let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
     provide { Xlate.Live(move st) } {
@@ -289,7 +378,7 @@ test "xlate o2c split across network chunks" {
     provide { Xlate.Live(move st) } {
         Xlate.begin(4u64, .O2C, true, 100i64, row(), "prov")
         Xlate.set_status(4u64, 200u16)
-        let a = Xlate.chunk(4u64, std.bytes.of_str("data: {\"auth\":\"x\"}\n\n"), false)
+        let _ = Xlate.chunk(4u64, std.bytes.of_str("data: {\"auth\":\"x\"}\n\n"), false)
         let a = Xlate.chunk(4u64, std.bytes.of_str("data: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \"},\"finish_reason\":null}]}\n\n"), false)
         assert std.text.from_utf8_lossy(a.view_of()).contains("message_start")
         let b = Xlate.chunk(4u64, std.bytes.of_str("data: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"), true)
@@ -313,6 +402,24 @@ test "xlate chunk split across network chunks" {
         assert sb.contains("\"content\":\"ok\"")
         assert sb.ends_with("data: [DONE]\n\n")
         let _ = Xlate.finish(2u64)
+    }
+}
+
+// Upstream dies mid-stream: last unterminated data line is flushed before the synthetic message_stop.
+test "xlate c2o: unterminated last line flushed, then message_stop, in that order" {
+    let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
+    provide { Xlate.Live(move st) } {
+        Xlate.begin(14u64, .C2O, true, 100i64, row(), "prov")
+        Xlate.set_status(14u64, 200u16)
+        let a = Xlate.chunk(14u64, std.bytes.of_str("data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"), false)
+        let b = Xlate.chunk(14u64, std.bytes.of_str("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"tail\"}}"), true)
+        let s = std.text.from_utf8_lossy(b.view_of())
+        if !s.contains("\"content\":\"tail\"") { std.test.fail_msg("no flushed delta: ${s}") }
+        if !s.contains("data: [DONE]") { std.test.fail_msg("no [DONE]: ${s}") }
+        let i_delta = s.find("\"content\":\"tail\"") ?? 0u64
+        let i_stop = s.find("data: [DONE]") ?? 0u64
+        assert i_delta < i_stop
+        let _ = Xlate.finish(14u64)
     }
 }
 

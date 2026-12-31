@@ -145,15 +145,6 @@ pub fn Limiter.success(mut l: Limiter, ip: str) {
 }
 
 // ---- API keys ----
-pub fn new_api_key() -> str needs { std.sys.Random } fails { std.os.Errno } {
-    let r = random_hex(24u64)?
-    "br-${r}"
-}
-
-pub fn new_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
-    random_hex(12u64)?
-}
-
 // ACL JSON: {"providers":[ids], "combos":[names], "kinds":["llm",...]}. Empty = allow all.
 @derive(std.Json)
 pub struct Acl {
@@ -173,6 +164,19 @@ pub fn acl_allows(acl: Acl, provider_id: str, combo_name: str, kind: str) -> boo
     if acl.providers.len() > 0u64 && !acl.providers.contains(provider_id) { return false }
     if combo_name != "" && acl.combos.len() > 0u64 && !acl.combos.contains(combo_name) { return false }
     true
+}
+
+test "mask_key: never reveals bytes 4..len-4, stable, empty stays empty" {
+    for k in ["br-0123456789abcdef", "sk-abcdefghijklmnopqrstuvwxyz", "12345678", "123456789", "x"] {
+        let m = mask_key(k)
+        assert m.len() == if k.len() > 8u64 { 11u64 } else { 4u64 }
+        if k.len() > 8u64 {
+            assert m.starts_with(k[0u64..4u64]) && m.ends_with(k[k.len() - 4u64..k.len()])
+            let mid = k[4u64..k.len() - 4u64]
+            if mid.len() > 3u64 { assert !m.contains(mid) }
+        } else { assert m == "****" }
+    }
+    assert mask_key("") == ""
 }
 
 test "argon2id roundtrip + wrong pw" {

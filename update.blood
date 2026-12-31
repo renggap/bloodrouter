@@ -4,7 +4,7 @@ namespace bloodrouter
 
 // Single source of truth for the running build. Must equal package.blood version: scripts/release.sh refuses
 // to cut a release otherwise and test/smoke.sh asserts /api/update/check reports it.
-pub const VERSION: str = "0.1.9"
+pub const VERSION: str = "0.1.10"
 
 const REPO: str = "renggap/bloodrouter"
 const RELEASES_URL: str = "https://api.github.com/repos/${REPO}/releases/latest"
@@ -226,7 +226,7 @@ pub shareable service DlOpts {
     fn extra() -> str
 }
 
-pub fn dl_extra() -> str needs { std.sys.Process, std.sys.Env } {
+pub fn dl_extra() -> str needs { std.sys.Env } {
     match std.sys.Env.var("BR_TEST_CA") { .Some(p) => "--cacert '${p}'", .None => "" }
 }
 
@@ -343,6 +343,26 @@ test "semver compare" {
     assert !is_newer("0.1.1", "0.1.1")
     assert !is_newer("", "0.1.1")
     assert !is_newer("0.1.0", "0.1.1")
+}
+
+test "semver_cmp property: antisymmetric, reflexive, transitive over a shuffled list" {
+    let vs = ["0.0.1", "0.1.0", "0.1.9", "0.1.10", "1.0.0", "1.0.1", "1.1.0", "2.0", "v2.0.0", "10.0.0"]
+    for a in vs.clone() {
+        assert semver_cmp(a, a) == 0i64
+        for b in vs.clone() {
+            let ab = semver_cmp(a, b)
+            let ba = semver_cmp(b, a)
+            assert ab == -ba
+            assert ab >= -1i64 && ab <= 1i64
+            for c in vs.clone() {
+                // a <= b and b <= c implies a <= c
+                if ab <= 0i64 && semver_cmp(b, c) <= 0i64 { if semver_cmp(a, c) > 0i64 { std.test.fail_msg("not transitive: ${a} ${b} ${c}") } }
+            }
+        }
+    }
+    // "v" prefix and 2-part versions compare equal to their 3-part form
+    assert semver_cmp("v2.0.0", "2.0.0") == 0i64 && semver_cmp("2.0", "2.0.0") == 0i64
+    assert semver_cmp("10.0.0", "2.0.0") == 1i64
 }
 
 test "parse github release + pick asset" {

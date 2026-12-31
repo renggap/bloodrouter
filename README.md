@@ -8,7 +8,7 @@ AI gateway for **custom providers only**: any OpenAI- or Anthropic-compatible en
 100% [Blood](https://github.com/anomalyco/blood) 0.0.28. Single password, dashboard on `:20130`.
 
 > [!NOTE]
-> **Tiny footprint.** 7.6 MB binary, single thread, **18 MB RSS idle, unchanged after 600 streamed requests at 50 concurrency**. Runs on the smallest VPS. See [Footprint](#footprint).
+> **Tiny footprint.** 9.9 MB binary, single thread, **3.5 MB heap idle, 5.5 MB after 600 streamed requests at 50 concurrency** (all 200). Runs on the smallest VPS. See [Footprint](#footprint).
 
 ## What it does
 
@@ -53,18 +53,17 @@ One binary, one thread, one SQLite file. Built to sit on the smallest VPS withou
 
 | Metric         | Value                                                                              |
 |----------------|------------------------------------------------------------------------------------|
-| Binary         | 7.6 MB, dynamically linked ELF (glibc `libm` only), no runtime to install          |
+| Binary         | 9.9 MB, dynamically linked ELF (glibc `libm` only), no runtime to install          |
 | Threads        | 1                                                                                  |
-| RSS idle       | 18 MB                                                                              |
-| RSS under load | 18 MB, unchanged after 600 streamed requests at 50 concurrency                     |
-| RSS peak       | 83 MB during startup and bursts only, returns to idle afterwards                   |
+| Heap idle      | 3.5 MB (`Pss_Anon`; RSS 12 MB incl. the binary and libc mapped from disk)         |
+| Heap under load| 5 MB peak during 600 streamed requests at 50 concurrency, 5.5 MB after             |
 | Disk           | one SQLite file, `data/bloodrouter.db`. Usage history capped at 1000 rows; daily and monthly aggregates are permanent and tiny |
 | Dependencies   | none beyond libc. No Redis, no DB server, no Node, no container                     |
 | Config         | none. No env vars; port, paths and caps are hardcoded                              |
 
-Measured with 600 streamed `/v1/chat/completions` requests at 50 concurrent, RSS sampled at idle and after the run: identical. Streamed responses are translated chunk by chunk (`xlate_stream`), so memory per request stays flat regardless of response length. Non-stream responses are buffered, bounded by upstream body size.
+Measured with `bash test/footprint.sh`: isolated instance, mock upstream, 600 streamed `/v1/chat/completions` at 50 concurrent, heap sampled every 50 ms via `/proc/<pid>/smaps_rollup`. The +2 MB after the run is SQLite's page cache filling with the 600 usage rows (bounded by SQLite's default cache size), not per-request growth: streamed responses are translated chunk by chunk (`xlate_stream`, per-chunk state moves, no clones) and pass-through keeps only an 8 KB tail per flight, so memory per request stays flat regardless of response length. Non-stream responses are buffered, bounded by upstream body size.
 
-> Numbers above are from the project's reference VPS benchmark. Idle RSS may differ by a few MB with a different libc or kernel page size.
+> Numbers from `test/footprint.sh` on the reference VPS (Linux x86_64, glibc). Heap may differ by a few hundred KB with a different libc; RSS by the binary size.
 
 ## API (session cookie, same as dashboard)
 
@@ -87,8 +86,9 @@ Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`
 
 ```
 blood check
-blood test         # 34 unit (auth, json, stream, translate, xlate, plugins)
-bash test/e2e.sh   # everything: smoke (80 curl checks), dashboard ui.ts / ui-plugins.ts on the seeded db, ui6.ts on a fresh db, via headless chrome CDP
+blood test         # 46 unit (auth, json, stream, translate, xlate, plugins, gateway; incl. property tests)
+bash test/e2e.sh   # everything: smoke (91 checks), dashboard ui.ts / ui-plugins.ts on the seeded db, ui6.ts on a fresh db, via headless chrome CDP
+bash test/footprint.sh  # heap idle/peak/after under 600 streamed requests at 50 concurrency (isolated instance)
 ```
 
 Smoke needs `bun`, `curl` and `google-chrome`. Everything runs on an isolated instance: port `20995`, db in `$OUT` (default `${TMPDIR:-/tmp}/bloodrouter-test`) via `BLOODROUTER_DB`/`PORT`. It never touches `data/bloodrouter.db` or the systemd service on `:20130`. (Before 0.1.4 the smoke script wiped `data/` and killed `./bloodrouter` by name; running it on the live box deleted the production db.)
