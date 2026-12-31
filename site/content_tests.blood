@@ -1,0 +1,52 @@
+// Content drift guards: the site must never advertise a version or install line the repo does not ship.
+// Runs from either Fs root (repo root via `blood test`, or site/ via `scripts/site.sh test`), so each file is
+// probed at both roots. ponytail: read_text never raises under the test host (returns a 5-byte error string),
+// so presence is detected by content, not by catch.
+fn read_txt(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+fn find_file(rooted: str) -> str needs { std.sys.Fs } {
+    // ../ first: from site/ that is the repo root; from the repo root it is missing and we fall back to `rooted`.
+    // (site/package.blood exists too, so `rooted` must not win when run from site/.)
+    let b = try { read_txt("../${rooted}")? } catch {
+        std.sys.IoError => { "" }
+        std.Malformed => { "" }
+    }
+    if b.len() > 10u64 { return b }
+    let a = try { read_txt(rooted)? } catch {
+        std.sys.IoError => { "" }
+        std.Malformed => { "" }
+    }
+    if a.len() > 10u64 { return a }
+    assert(false)
+    ""
+}
+
+fn root_version() -> str needs { std.sys.Fs } {
+    let pkg = find_file("package.blood")
+    let lines = pkg.split("\n")
+    let found = ""
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if l.starts_with("version:") { found = l }
+    }
+    let parts = found.split("\"")
+    assert(parts.len() > 1u64)
+    parts[1].clone()
+}
+
+test "site VERSION matches ../package.blood" {
+    provide { std.sys.Host } {
+        let ver = root_version()
+        assert(ver == site.VERSION)
+    }
+}
+
+test "INSTALL_CMD is the exact line in install.sh usage" {
+    provide { std.sys.Host } {
+        let sh = find_file("install.sh")
+        assert(sh.contains("#   ${site.INSTALL_CMD}"))
+        assert(site.INSTALL_CMD.ends_with("| sudo sh"))
+    }
+}

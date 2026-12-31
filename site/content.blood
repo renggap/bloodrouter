@@ -1,0 +1,90 @@
+/// Every word on the site, as data. Tests assert the facts in here against the repo (install.sh, package.blood).
+namespace site
+
+pub const ORIGIN: str = "https://bloodrouter.pages.dev"
+pub const REPO: str = "https://github.com/renggap/bloodrouter"
+pub const BLOOD: str = "https://github.com/anomalyco/blood"
+pub const JOKO: str = "https://github.com/rayasabari/joko-ui"
+pub const LICENSE_URL: str = "https://opensource.org/licenses/MIT"
+pub const TAGLINE: str = "Your own AI gateway. Any provider. One binary."
+/// Must equal package.blood `version` and update.blood VERSION (content_tests asserts it).
+pub const VERSION: str = "0.1.10"
+pub const DESCRIPTION: str = "bloodrouter routes OpenAI and Anthropic clients to any compatible provider endpoint you point it at. One 9.9 MB binary, one password, 3.5 MB of heap. Cross-dialect, fallback combos, circuit breaker, usage log."
+
+/// Same string as the usage comment at the top of install.sh (content_tests.blood asserts it).
+pub const INSTALL_CMD: str = "curl -fsSL https://raw.githubusercontent.com/renggap/bloodrouter/main/install.sh | sudo sh"
+pub const MANUAL_CMD: str = "curl -L -o bloodrouter https://github.com/renggap/bloodrouter/releases/latest/download/bloodrouter-linux-x86_64\nchmod +x bloodrouter && ./bloodrouter"
+pub const DASHBOARD_URL: str = "http://<host>:20130"
+
+pub const SNIPPET_CURL: str = "curl http://<host>:20130/v1/chat/completions \\\n  -H \"Authorization: Bearer br-...\" \\\n  -H \"content-type: application/json\" \\\n  -d '{\"model\":\"<model>\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'"
+pub const SNIPPET_OPENAI: str = "from openai import OpenAI\nclient = OpenAI(base_url=\"http://<host>:20130/v1\", api_key=\"br-...\")\nr = client.chat.completions.create(model=\"<model>\", messages=[{\"role\":\"user\",\"content\":\"hi\"}])"
+pub const SNIPPET_ANTHROPIC: str = "import anthropic\nclient = anthropic.Anthropic(base_url=\"http://<host>:20130\", auth_token=\"br-...\")\nr = client.messages.create(model=\"<model>\", max_tokens=256, messages=[{\"role\":\"user\",\"content\":\"hi\"}])"
+
+pub struct Feature { pub title: str, pub body: str, pub icon: str }
+pub struct Faq { pub q: str, pub a: str }
+pub struct Stat { pub value: str, pub label: str, pub note: str }
+pub struct Version { pub tag: str, pub date: str, pub notes: Vec<str> }
+pub struct Endpoint { pub method: str, pub path: str, pub body: str }
+
+pub fn features() -> Vec<Feature> {
+    [
+        Feature { title: "Custom providers only", body: "Any OpenAI- or Anthropic-compatible endpoint you point it at: base URL, dialect, auth header, models. No built-in vendor list, no accounts created for you.", icon: "providers" },
+        Feature { title: "Cross-dialect", body: "An OpenAI client can hit an Anthropic provider and vice versa. Stream and non-stream, tools included. Upstream error bodies (status 400+) pass through verbatim.", icon: "xlate" },
+        Feature { title: "Combos and circuit breaker", body: "Name a list of provider/model steps: fallback (first that works), round-robin (rotating start) or weighted (random by weight). The rest always serve as fallbacks. Three 5xx in a row opens a provider for 60 s.", icon: "combo" },
+        Feature { title: "Keys, ACL, usage", body: "Hand out br- keys, optionally limited to providers, combos and kinds. Every request is logged with prompt and completion tokens; daily and monthly aggregates are permanent.", icon: "key" },
+        Feature { title: "Plugins for agents", body: "Ponytail, Caveman and RTK skills are prepended to the system prompt of every proxied request, in both dialects. Loop Guard breaks repeated tool-call loops with one router note. Dashboard toggles.", icon: "plugin" },
+        Feature { title: "A dashboard you can read", body: "Single password. Providers with a Test button that spends no tokens, keys, combos, plugins, usage charts, self-update. Dark and light.", icon: "dash" },
+    ]
+}
+
+pub fn faqs() -> Vec<Faq> {
+    [
+        Faq { q: "Which providers work?", a: "Anything that speaks the OpenAI chat completions dialect (/v1/chat/completions) or the Anthropic messages dialect (/v1/messages): OpenRouter, Together, Groq, DeepSeek, Mistral, vLLM, Ollama with an OpenAI shim, a Claude-compatible proxy, your own model server. You give bloodrouter the base URL and a key; it never assumes a vendor." },
+        Faq { q: "Is this for the official OpenAI and Anthropic APIs?", a: "Those work too, since they define the dialects, but bloodrouter is built for the endpoints that are not first-class citizens elsewhere. There is no vendor onboarding, no price list, no cost tracking." },
+        Faq { q: "Where does my data live?", a: "One SQLite file next to the binary (data/bloodrouter.db, or /var/lib/bloodrouter/data with the installer). Providers, keys, combos, settings and the last 1000 requests. Nothing leaves your machine except the requests you proxy." },
+        Faq { q: "How do I upgrade?", a: "Run the same one-line installer again: the binary is replaced and the service restarted, data is kept. Or press Update in the dashboard; it downloads the latest GitHub release, verifies SHA-256 and swaps the binary in place." },
+        Faq { q: "Is there a Docker image?", a: "No, by design. One statically-minded binary (glibc libm only), one thread, no runtime to install, no container to maintain. Copy it to any Linux x86_64 box and run it." },
+        Faq { q: "Linux only?", a: "Yes. Releases are linux-x86_64 with systemd. The source builds anywhere Blood 0.0.28 runs, but the installer, the updater and the footprint numbers are Linux." },
+    ]
+}
+
+pub fn footprint() -> Vec<Stat> {
+    [
+        Stat { value: "9.9 MB", label: "Binary", note: "dynamically linked ELF, glibc libm only" },
+        Stat { value: "1", label: "Thread", note: "single-threaded, async runtime" },
+        Stat { value: "3.5 MB", label: "Heap idle", note: "Pss_Anon; RSS 12 MB with binary and libc" },
+        Stat { value: "5.5 MB", label: "Heap after load", note: "600 streamed requests at 50 concurrency, all 200" },
+        Stat { value: "0", label: "Dependencies", note: "no Redis, no DB server, no Node, no container" },
+        Stat { value: "0", label: "Env vars", note: "port, paths and caps are hardcoded" },
+    ]
+}
+
+/// Hand-maintained from `git log`, newest first. Keep in step with scripts/release.sh tags.
+pub fn versions() -> Vec<Version> {
+    [
+        Version { tag: "v0.1.10", date: "2026-12-31", notes: ["Hot path: no O(n^2) pass tail, no Flight clone per chunk, parse body once", "Property tests for every bug in git history; measured footprint in README"] },
+        Version { tag: "v0.1.9", date: "2026-12-31", notes: ["Default binary path is target/bloodrouter, never the repo root (systemd ExecStart)"] },
+        Version { tag: "v0.1.8", date: "2026-12-30", notes: ["Combos: reset turn state on combo edit/delete, exact weighted turns, drag only for fallback"] },
+        Version { tag: "v0.1.7", date: "2026-12-30", notes: ["Name/model provider pins", "Combo modes: fallback, round-robin, weighted"] },
+        Version { tag: "v0.1.6", date: "2026-12-30", notes: ["Blood 0.0.28 (awslc crypto and TLS, no system OpenSSL)", "Stale update-check cache fix"] },
+        Version { tag: "v0.1.5", date: "2026-12-30", notes: ["Updater showed the wrong version (VERSION constant stuck at 0.1.3)"] },
+        Version { tag: "v0.1.4", date: "2026-12-30", notes: ["Plugins: Ponytail, Caveman, RTK skills, Loop Guard, breaker switch", "Isolated e2e harness (never touches data/ or the systemd service)"] },
+        Version { tag: "v0.1.3", date: "2026-12-30", notes: ["Dashboard UX, combo fallback, one-line installer"] },
+        Version { tag: "v0.1.2", date: "2026-12-29", notes: ["Self-update from the dashboard"] },
+        Version { tag: "v0.1.1", date: "2026-12-29", notes: ["Usage stats and paging, systemd and RAM docs, review fixes"] },
+        Version { tag: "v0.1.0", date: "2026-12-29", notes: ["AI gateway for custom OpenAI and Anthropic-compatible providers, in Blood"] },
+    ]
+}
+
+pub fn endpoints() -> Vec<Endpoint> {
+    [
+        Endpoint { method: "POST", path: "/v1/chat/completions", body: "OpenAI dialect. Routed by model." },
+        Endpoint { method: "POST", path: "/v1/messages", body: "Anthropic dialect. Routed by model." },
+        Endpoint { method: "GET", path: "/v1/models", body: "Every model of every active provider and combo." },
+        Endpoint { method: "POST", path: "/v1/responses", body: "501. Not built." },
+    ]
+}
+
+pub fn trust_items() -> Vec<str> {
+    ["v${VERSION}", "9.9 MB binary", "1 thread", "3.5 MB heap", "MIT"]
+}

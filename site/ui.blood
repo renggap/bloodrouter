@@ -1,0 +1,255 @@
+/// Shared page parts: head metadata, header, footer, code blocks, tabs, icons.
+namespace site
+
+pub const GITHUB_MARK: str = "M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+
+/// Feature icons keyed by `Feature.icon`: 24x24, stroke = currentColor.
+pub fn icon(name: str, mut v: web.View<web.Empty>) {
+    v.el("svg", decorative: true) { v =>
+        v.attr("viewBox", "0 0 24 24")
+        v.attr("fill", "none")
+        v.attr("stroke", "currentColor")
+        v.attr("stroke-width", "1.8")
+        v.attr("stroke-linecap", "round")
+        v.attr("stroke-linejoin", "round")
+        match name {
+            "providers" => {
+                v.el("rect") { v => v.attr("x", "3"); v.attr("y", "4"); v.attr("width", "7"); v.attr("height", "6"); v.attr("rx", "1.5") }
+                v.el("rect") { v => v.attr("x", "14"); v.attr("y", "4"); v.attr("width", "7"); v.attr("height", "6"); v.attr("rx", "1.5") }
+                v.el("rect") { v => v.attr("x", "8.5"); v.attr("y", "15"); v.attr("width", "7"); v.attr("height", "6"); v.attr("rx", "1.5") }
+                v.el("path") { v => v.attr("d", "M6.5 10v2.5h11V10M12 12.5V15") }
+            }
+            "xlate" => {
+                v.el("path") { v => v.attr("d", "M4 7h11M12 4l3 3-3 3M20 17H9M12 14l-3 3 3 3") }
+            }
+            "combo" => {
+                v.el("path") { v => v.attr("d", "M5 12h4M15 12h4") }
+                v.el("circle") { v => v.attr("cx", "12"); v.attr("cy", "12"); v.attr("r", "3") }
+                v.el("circle") { v => v.attr("cx", "3.5"); v.attr("cy", "12"); v.attr("r", "1.5") }
+                v.el("circle") { v => v.attr("cx", "20.5"); v.attr("cy", "12"); v.attr("r", "1.5") }
+                v.el("path") { v => v.attr("d", "M12 9V5M12 19v-4") }
+            }
+            "key" => {
+                v.el("circle") { v => v.attr("cx", "8"); v.attr("cy", "14"); v.attr("r", "4") }
+                v.el("path") { v => v.attr("d", "M11 11l9-9M17 5l2 2M14.5 7.5l2 2") }
+            }
+            "plugin" => {
+                v.el("path") { v => v.attr("d", "M9 3v4M15 3v4M6 7h12v4a6 6 0 0 1-12 0V7ZM12 17v4") }
+            }
+            _ => {
+                v.el("rect") { v => v.attr("x", "3"); v.attr("y", "4"); v.attr("width", "18"); v.attr("height", "16"); v.attr("rx", "2") }
+                v.el("path") { v => v.attr("d", "M3 9h18M8 13h4M8 16h7") }
+            }
+        }
+    }
+}
+
+/// Theme restore before first paint, so there is no flash. Tiny, inline, no runtime dependency.
+pub const THEME_INIT: str = "(function(){try{var t=localStorage.getItem('bw:data-theme');if(t)document.documentElement.setAttribute('data-theme',t)}catch(e){}})()"
+
+/// Head with canonical, Open Graph, Twitter, JSON-LD. `canonical` must be an absolute URL.
+/// 0.0.28 rule: `Head` fields are `view str`, so they may only borrow fn parameters, never locals.
+pub fn page_head(title: str, desc: str, canonical: str, noindex: bool) -> web.Head {
+    let more = head_tags(title, desc, canonical)
+    web.Head {
+        title,
+        description: desc,
+        canonical,
+        icon: "/favicon.svg",
+        theme_color: "#111827",
+        styles: "", // set by main.blood: the hashed stylesheet URL
+        noindex,
+        more: move more,
+    }
+}
+
+priv fn head_tags(title: str, desc: str, canonical: str) -> Vec<web.Tag> {
+    let og_image = "${ORIGIN}/og.png"
+    let more: Vec<web.Tag> = [
+        web.Tag.meta("color-scheme", "dark light"),
+        web.Tag.link("canonical", canonical),
+        web.Tag.link("manifest", "/site.webmanifest"),
+        web.Tag { kind: "script", attrs: [], body: THEME_INIT },
+        web.Tag.meta("og:site_name", "bloodrouter"),
+        web.Tag.meta("og:title", title),
+        web.Tag.meta("og:description", desc),
+        web.Tag.meta("og:url", canonical),
+        web.Tag.meta("og:type", "website"),
+        web.Tag.meta("og:image", og_image),
+        web.Tag.meta("og:image:width", "1200"),
+        web.Tag.meta("og:image:height", "380"),
+        web.Tag.meta("twitter:card", "summary_large_image"),
+        web.Tag.meta("twitter:title", title),
+        web.Tag.meta("twitter:description", desc),
+        web.Tag.meta("twitter:image", og_image),
+        web.Tag { kind: "script", attrs: [("type", "application/ld+json")], body: json_ld() },
+    ]
+    move more
+}
+
+/// SoftwareApplication schema, built as data (never hand-concatenated). Keys start with `@`, which no
+/// struct field can, so it is a `std.json.Value` object rather than `@derive(std.Json)`.
+fn ld_k(k: str, val: str) -> (str, std.json.Value) { (k.clone(), .Str { value: val.clone() }) }
+
+pub fn json_ld() -> str {
+    let items = [
+        ld_k("@context", "https://schema.org"),
+        ld_k("@type", "SoftwareApplication"),
+        ld_k("name", "bloodrouter"),
+        ld_k("description", DESCRIPTION),
+        ld_k("url", ORIGIN),
+        ld_k("applicationCategory", "DeveloperApplication"),
+        ld_k("operatingSystem", "Linux"),
+        ld_k("programmingLanguage", "Blood"),
+        ld_k("softwareVersion", VERSION),
+        ld_k("license", LICENSE_URL),
+    ]
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        keys.push(items[i].0.clone())
+        values.push(items[i].1.clone())
+    }
+    let offer_keys = std.buf.new<str>()
+    let offer_values = std.buf.new<std.json.Value>()
+    offer_keys.push("@type")
+    offer_values.push(.Str { value: "Offer" })
+    offer_keys.push("price")
+    offer_values.push(.Str { value: "0" })
+    offer_keys.push("priceCurrency")
+    offer_values.push(.Str { value: "USD" })
+    keys.push("offers")
+    values.push(.Object { keys: offer_keys, values: offer_values })
+    std.json.Value.encode(.Object { keys, values })
+}
+
+pub fn github_mark(mut v: web.View<web.Empty>) {
+    v.el("svg", decorative: true) { v =>
+        v.attr("viewBox", "0 0 16 16")
+        v.attr("fill", "currentColor")
+        v.el("path") { v => v.attr("d", GITHUB_MARK) }
+    }
+}
+
+/// Sticky header. `with_theme` adds the two theme buttons (Tier 1 DocAttr tap).
+pub fn header(with_theme: bool, logo_url: str, mut v: web.View<web.Empty>) {
+    v.header(class: "header") { v =>
+        v.div(class: "container header__in") { v =>
+            v.link("/", class: "wordmark", label: "bloodrouter home") { v =>
+                v.el("img") { v =>
+                    v.attr("src", logo_url)
+                    v.attr("alt", "")
+                    v.attr("width", "28")
+                    v.attr("height", "28")
+                }
+                v.span { v => v.text("bloodrouter") }
+            }
+            v.nav(class: "nav", label: "Site") { v =>
+                v.link("/#features") { v => v.text("Features") }
+                v.link("/#install") { v => v.text("Install") }
+                v.link("/docs/") { v => v.text("Docs") }
+                v.link("/changelog/") { v => v.text("Changelog") }
+                v.link(REPO, class: "nav__gh") { v =>
+                    github_mark(mut v)
+                    v.span { v => v.text("GitHub") }
+                }
+                if with_theme {
+                    theme_buttons(mut v)
+                }
+            }
+        }
+    }
+}
+
+/// Two buttons, DocAttr tap with remember: the one for the current theme is hidden by CSS.
+pub fn theme_buttons(mut v: web.View<web.Empty>) {
+    v.el("button", class: "btn btn--icon", label: "Switch to dark theme") { v =>
+        v.attr("type", "button")
+        v.attr("data-theme-btn", "dark")
+        v.tap(.DocAttr { name: "data-theme", value: "dark", remember: true })
+        v.el("svg", decorative: true) { v =>
+            v.attr("viewBox", "0 0 24 24")
+            v.attr("fill", "none")
+            v.attr("stroke", "currentColor")
+            v.attr("stroke-width", "2")
+            v.attr("stroke-linecap", "round")
+            v.el("path") { v => v.attr("d", "M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10Z") }
+        }
+    }
+    v.el("button", class: "btn btn--icon", label: "Switch to light theme") { v =>
+        v.attr("type", "button")
+        v.attr("data-theme-btn", "light")
+        v.tap(.DocAttr { name: "data-theme", value: "light", remember: true })
+        v.el("svg", decorative: true) { v =>
+            v.attr("viewBox", "0 0 24 24")
+            v.attr("fill", "none")
+            v.attr("stroke", "currentColor")
+            v.attr("stroke-width", "2")
+            v.attr("stroke-linecap", "round")
+            v.el("circle") { v => v.attr("cx", "12"); v.attr("cy", "12"); v.attr("r", "4") }
+            v.el("path") { v => v.attr("d", "M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4") }
+        }
+    }
+}
+
+pub fn footer(mut v: web.View<web.Empty>) {
+    v.footer(class: "footer") { v =>
+        v.div(class: "container footer__in") { v =>
+            v.div(class: "footer__brand") { v =>
+                v.span { v => v.text("bloodrouter: AI gateway for custom OpenAI- and Anthropic-compatible providers.") }
+                v.span { v =>
+                    v.text("MIT licensed. Built with ")
+                    v.link(BLOOD) { v => v.text("Blood") }
+                    v.text(". Dashboard styling after ")
+                    v.link(JOKO) { v => v.text("JokoUI") }
+                    v.text(".")
+                }
+            }
+            v.div(class: "footer__links") { v =>
+                v.link("/docs/") { v => v.text("Docs") }
+                v.link("/changelog/") { v => v.text("Changelog") }
+                v.link(REPO) { v => v.text("GitHub") }
+                v.link("/llms.txt") { v => v.text("llms.txt") }
+                v.link("${REPO}/blob/main/LICENSE") { v => v.text("License") }
+                v.span(class: "footer__ver") { v => v.text("v${VERSION}") }
+            }
+        }
+    }
+}
+
+/// Code block with a copy button (Tier 1 Copy tap).
+pub fn code_block(code: str, mut v: web.View<web.Empty>) {
+    v.div(class: "code") { v =>
+        v.el("button", class: "code__copy", label: "Copy to clipboard") { v =>
+            v.attr("type", "button")
+            v.tap(.Copy { text: code.clone(), done: "Copied" })
+            v.text("Copy")
+        }
+        v.pre { v => v.code { v => v.text(code) } }
+    }
+}
+
+/// Tab button. Pair with `panel` using the same `group`/`id`.
+pub fn tab(group: str, id: str, label: str, selected: bool, mut v: web.View<web.Empty>) {
+    v.el("button", class: "tab", role: "tab", label: label) { v =>
+        v.attr("type", "button")
+        v.aria(.Selected(selected))
+        v.attr("tabindex", if selected { "0" } else { "-1" })
+        v.tap(.Tab { group: group.clone(), panel: id.clone(), selected })
+        v.text(label)
+    }
+}
+
+pub fn panel(group: str, id: str, selected: bool, mut v: web.View<web.Empty>, body: (mut web.View<web.Empty>) -> ()) {
+    v.div(class: "panel", role: "tabpanel", hidden: !selected) { v =>
+        v.attr("data-bw-panel-group", group)
+        v.attr("data-bw-panel-id", id)
+        v.attr("tabindex", "0")
+        body(mut v)
+    }
+}
+
+/// Skip link: first focusable element on every page.
+pub fn skip_link(mut v: web.View<web.Empty>) {
+    v.link("#main", class: "skip") { v => v.text("Skip to content") }
+}

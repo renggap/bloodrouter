@@ -1,0 +1,330 @@
+/// Docs page: static, long-form, with a sticky table of contents.
+namespace site
+
+priv fn toc_link(id: str, label: str, mut v: web.View<web.Empty>) {
+    v.el("a", class: "toc__link", label: label) { v =>
+        v.attr("href", "#${id}")
+        v.text(label)
+    }
+}
+
+priv fn toc(mut v: web.View<web.Empty>) {
+    v.nav(class: "toc", label: "On this page") { v =>
+        v.el("div", class: "toc__title") { v => v.text("On this page") }
+        toc_link("quickstart", "Quick start", mut v)
+        toc_link("providers", "Providers", mut v)
+        toc_link("combos", "Combos", mut v)
+        toc_link("keys", "API keys and ACL", mut v)
+        toc_link("clients", "Clients", mut v)
+        toc_link("endpoints", "Endpoints", mut v)
+        toc_link("plugins", "Plugins", mut v)
+        toc_link("operations", "Operations", mut v)
+        toc_link("troubleshooting", "Troubleshooting", mut v)
+        toc_link("faq", "FAQ", mut v)
+    }
+}
+
+priv fn h2(id: str, text: str, mut v: web.View<web.Empty>) {
+    v.el("h2", id: id) { v => v.text(text) }
+}
+
+priv fn h3(text: str, mut v: web.View<web.Empty>) {
+    v.el("h3") { v => v.text(text) }
+}
+
+/// Quick start: ordered, each step one action.
+priv fn sec_quickstart(mut v: web.View<web.Empty>) {
+    h2("quickstart", "Quick start", mut v)
+    v.p { v =>
+        v.text("A Linux x86_64 machine with systemd. Three minutes.")
+    }
+    v.el("ol", class: "steps--list") { v =>
+        v.el("li") { v =>
+            v.el("b") { v => v.text("Install. ") }
+            v.text("Runs as root, puts the binary in /usr/local/bin, writes /etc/systemd/system/bloodrouter.service, starts it.")
+            v.div(class: "code") { v =>
+                v.el("button", class: "code__copy", label: "Copy to clipboard") { v =>
+                    v.attr("type", "button")
+                    v.tap(.Copy { text: INSTALL_CMD.clone(), done: "Copied" })
+                    v.text("Copy")
+                }
+                v.pre { v => v.code { v => v.text(INSTALL_CMD) } }
+            }
+        }
+        v.el("li") { v =>
+            v.el("b") { v => v.text("Set the password. ") }
+            v.text("Open http://<host>:20130. The first visit asks for one. Until then every /api route answers 409 setup_required; nothing is reachable without it.")
+        }
+        v.el("li") { v =>
+            v.el("b") { v => v.text("Add a provider. ") }
+            v.text("Providers, Add. Base URL (with or without /v1), dialect openai or anthropic, auth header, key, model names (one per line). Test provider sends a one-token request to the first model and shows the status, so typos surface before a client sees them.")
+        }
+        v.el("li") { v =>
+            v.el("b") { v => v.text("Create a key. ") }
+            v.text("Keys, Add. Name it after the client, pick the providers or combos it may use (or All), copy the br-... key once.")
+        }
+        v.el("li") { v =>
+            v.el("b") { v => v.text("Point a client at it. ") }
+            v.text("See ")
+            v.link("#clients") { v => v.text("Clients") }
+            v.text(". The Home page of the dashboard has the snippets filled in with your host and key.")
+        }
+    }
+    v.div(class: "callout") { v =>
+        v.span { v => v.text("Upgrade") }
+        v.span { v =>
+            v.text("Dashboard: Update, Check. Or rerun the install command. Data lives in /var/lib/bloodrouter (systemd) or ./data (manual) and is kept.")
+        }
+    }
+}
+
+priv fn sec_providers(mut v: web.View<web.Empty>) {
+    h2("providers", "Providers", mut v)
+    v.p { v => v.text("A provider is one upstream endpoint. bloodrouter has no vendor list: whatever speaks the OpenAI or Anthropic dialect works.") }
+    v.div(class: "grid grid--2") { v =>
+        v.div(class: "card") { v =>
+            h3("openai dialect", mut v)
+            v.p { v => v.text("POST {base_url}/chat/completions, Authorization: Bearer {key}. base_url may include /v1; the router joins it once.") }
+        }
+        v.div(class: "card") { v =>
+            h3("anthropic dialect", mut v)
+            v.p { v => v.text("POST {base_url}/v1/messages, x-api-key: {key} plus anthropic-version. base_url normally has no /v1.") }
+        }
+    }
+    v.p { v =>
+        v.text("Models are free-form names. A client request names one; the router finds the provider (or combo) that lists it. ")
+        v.el("b") { v => v.text("Test provider") }
+        v.text(" spends no tokens: it asks the endpoint for its model list when available, else sends a 1-token completion.")
+    }
+    v.el("h3") { v => v.text("Fields") }
+    v.div(class: "table-wrap") { v =>
+        v.el("table", class: "table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Field") }
+                    v.el("th") { v => v.text("Meaning") }
+                }
+            }
+            v.el("tbody") { v =>
+                let rows = [
+                    ("name", "Shown in the dashboard and logs."),
+                    ("base_url", "Upstream root. Trailing / is stripped on save."),
+                    ("dialect", "openai or anthropic: how requests to it are shaped and how its errors and streams are read."),
+                    ("auth_header", "Authorization: Bearer by default, or a custom header such as api-key."),
+                    ("api_key", "Stored in SQLite. Shown masked (first 4 and last 4) everywhere it leaves the process."),
+                    ("models", "One model name per line. What clients may ask for through this provider."),
+                    ("timeout_s", "Per-request upstream timeout. 0 = none."),
+                ]
+                for i in 0..rows.len() {
+                    let r = rows[i]
+                    v.el("tr") { v =>
+                        v.el("td") { v => v.el("code", class: "inline-code") { v => v.text(r.0) } }
+                        v.el("td") { v => v.text(r.1) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sec_combos(mut v: web.View<web.Empty>) {
+    h2("combos", "Combos", mut v)
+    v.p { v => v.text("A combo is a named ordered list of provider + model steps. Clients ask for the combo name as the model.") }
+    v.div(class: "grid grid--3") { v =>
+        v.div(class: "card") { v =>
+            h3("fallback", mut v)
+            v.p { v => v.text("Try step 1, then 2, then 3. The first that answers wins.") }
+        }
+        v.div(class: "card") { v =>
+            h3("round-robin", mut v)
+            v.p { v => v.text("Rotate the starting step per request. Remaining steps are fallbacks.") }
+        }
+        v.div(class: "card") { v =>
+            h3("weighted", mut v)
+            v.p { v => v.text("Pick the start by weight at random. Remaining steps are fallbacks.") }
+        }
+    }
+    v.el("h3") { v => v.text("Circuit breaker") }
+    v.p { v => v.text("Three 5xx (or timeouts) in a row on a provider open it for 60 s. While open, requests skip straight to the next step. A success closes it.") }
+    v.p { v =>
+        v.text("Upstream 4xx answers are the client's problem and come back verbatim; the router does not translate error bodies, retry them, or count them against the breaker.")
+    }
+}
+
+priv fn sec_keys(mut v: web.View<web.Empty>) {
+    h2("keys", "API keys and ACL", mut v)
+    v.p { v => v.text("Keys start with br-. A key may be limited to named providers, named combos, and kinds (chat, messages, models). A key with nothing checked can use everything.") }
+    v.p { v => v.text("Keys are stored hashed (argon2id, same as the dashboard password). The dashboard shows a key in full exactly once, at creation.") }
+    v.p { v => v.text("Rotating: create the new key, switch clients, delete the old one. Usage rows keep the old key's name so history stays readable.") }
+}
+
+priv fn sec_clients(mut v: web.View<web.Empty>) {
+    h2("clients", "Clients", mut v)
+    v.p { v => v.text("Same gateway, both dialects. Replace <host> and br-... with your values.") }
+    v.div(class: "tabs", role: "tablist", label: "Client") { v =>
+        tab("docs-client", "curl", "curl", true, mut v)
+        tab("docs-client", "openai", "OpenAI SDK (Python)", false, mut v)
+        tab("docs-client", "anthropic", "Anthropic SDK (Python)", false, mut v)
+    }
+    panel("docs-client", "curl", true, mut v) { mut v => code_block(SNIPPET_CURL, mut v) }
+    panel("docs-client", "openai", false, mut v) { mut v =>
+        code_block(SNIPPET_OPENAI, mut v)
+        v.p { v => v.text("base_url ends in /v1. model is a provider model or a combo name.") }
+    }
+    panel("docs-client", "anthropic", false, mut v) { mut v =>
+        code_block(SNIPPET_ANTHROPIC, mut v)
+        v.p { v =>
+            v.text("Pass the key as ")
+            v.el("code", class: "inline-code") { v => v.text("auth_token") }
+            v.text(", not api_key: the SDK puts api_key in x-api-key, which the gateway does not read.")
+        }
+    }
+    v.p { v =>
+        v.text("Other languages: anything that lets you set base URL and bearer token works. ")
+        v.link("/llms.txt") { v => v.text("llms.txt") }
+        v.text(" has the short version for agents.")
+    }
+}
+
+priv fn sec_endpoints(mut v: web.View<web.Empty>) {
+    h2("endpoints", "Endpoints", mut v)
+    v.div(class: "table-wrap") { v =>
+        v.el("table", class: "table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Method") }
+                    v.el("th") { v => v.text("Path") }
+                    v.el("th") { v => v.text("Body") }
+                }
+            }
+            v.el("tbody") { v =>
+                let rows = endpoints()
+                for i in 0..rows.len() {
+                    let e = rows[i]
+                    v.el("tr") { v =>
+                        v.el("td") { v => v.text(e.method) }
+                        v.el("td") { v => v.el("code", class: "inline-code") { v => v.text(e.path) } }
+                        v.el("td") { v => v.text(e.body) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sec_plugins(mut v: web.View<web.Empty>) {
+    h2("plugins", "Plugins", mut v)
+    v.p { v => v.text("Plugins change requests in flight. They are off by default and toggled per dashboard.") }
+    v.div(class: "grid grid--2") { v =>
+        v.div(class: "card") { v =>
+            h3("Ponytail, Caveman, RTK", mut v)
+            v.p { v => v.text("Prepend the matching skill text to the system prompt of every proxied request, in both dialects. No client change needed.") }
+        }
+        v.div(class: "card") { v =>
+            h3("Loop Guard", mut v)
+            v.p { v => v.text("Detects repeated tool calls (same name, same arguments) and inserts one router note into the next request so the model breaks the loop. Off by default.") }
+        }
+    }
+}
+
+priv fn sec_operations(mut v: web.View<web.Empty>) {
+    h2("operations", "Operations", mut v)
+    v.el("h3") { v => v.text("Where things live") }
+    v.div(class: "table-wrap") { v =>
+        v.el("table", class: "table") { v =>
+            v.el("tbody") { v =>
+                let rows = [
+                    ("/usr/local/bin/bloodrouter", "binary"),
+                    ("/etc/systemd/system/bloodrouter.service", "systemd unit"),
+                    ("/var/lib/bloodrouter/bloodrouter.db", "SQLite: providers, keys, combos, plugins, usage (systemd install)"),
+                    ("./data/bloodrouter.db", "same, when started by hand from the binary's directory"),
+                    (":20130", "dashboard and API, all interfaces"),
+                ]
+                for i in 0..rows.len() {
+                    let r = rows[i]
+                    v.el("tr") { v =>
+                        v.el("td") { v => v.el("code", class: "inline-code") { v => v.text(r.0) } }
+                        v.el("td") { v => v.text(r.1) }
+                    }
+                }
+            }
+        }
+    }
+    v.el("h3") { v => v.text("Update") }
+    v.p { v => v.text("Dashboard: Update, Check, then Update. It downloads the release for this version, verifies SHA-256, swaps the binary and restarts the service. Rollback: the previous binary is kept as bloodrouter.prev; the same page can switch back.") }
+    v.el("h3") { v => v.text("Backups") }
+    v.p { v => v.text("Copy the .db file. One file, SQLite, no other state. Do it with the service stopped or use sqlite3 .backup.") }
+    v.el("h3") { v => v.text("Logs") }
+    v.p { v => v.text("journalctl -u bloodrouter. One line per request: time, key, model, provider (or combo step), status, prompt and completion tokens, latency.") }
+}
+
+priv fn sec_troubleshooting(mut v: web.View<web.Empty>) {
+    h2("troubleshooting", "Troubleshooting", mut v)
+    v.div(class: "faq") { v =>
+        v.el("details") { v =>
+            v.el("summary") { v => v.text("401 from the gateway") }
+            v.p { v => v.text("Missing or unknown br- key in Authorization: Bearer. The dashboard password is not an API key.") }
+        }
+        v.el("details") { v =>
+            v.el("summary") { v => v.text("404 model_not_found") }
+            v.p { v => v.text("No active provider lists that model and no combo has that name. Check spelling; names are exact.") }
+        }
+        v.el("details") { v =>
+            v.el("summary") { v => v.text("502 or 503 upstream_error") }
+            v.p { v => v.text("The provider answered 5xx, timed out, or could not be connected. Test provider shows the exact status. Three in a row open the breaker for 60 s.") }
+        }
+        v.el("details") { v =>
+            v.el("summary") { v => v.text("The dashboard says locked") }
+            v.p { v => v.text("Five wrong passwords in 15 minutes. Wait or restart the service; the limiter is in memory.") }
+        }
+        v.el("details") { v =>
+            v.el("summary") { v => v.text("Setup says a password already exists") }
+            v.p { v => v.text("The db file already has one. That is the only state; delete it only if you mean to start over.") }
+        }
+    }
+}
+
+priv fn sec_faq(mut v: web.View<web.Empty>) {
+    h2("faq", "FAQ", mut v)
+    v.div(class: "faq") { v =>
+        let items = faqs()
+        for i in 0..items.len() {
+            let f = items[i]
+            v.el("details") { v =>
+                v.attr("name", "faq-docs")
+                v.el("summary") { v => v.text(f.q) }
+                v.p { v => v.text(f.a) }
+            }
+        }
+    }
+}
+
+/// Docs. `canonical`, `css`, `logo_url` are params: `web.Head` fields are `view str` and may only borrow parameters.
+pub fn docs(css: str, canonical: str, logo_url: str) -> str {
+    let head = page_head("Docs: bloodrouter", "Install, providers, combos, keys, clients, endpoints, plugins, operations and troubleshooting for bloodrouter.", canonical, false)
+    head.styles = css
+    web.page(head) { v =>
+        skip_link(mut v)
+        header(true, logo_url, mut v)
+        v.main_el(class: "page", id: "main") { v =>
+            v.div(class: "container layout") { v =>
+                toc(mut v)
+                v.el("article", class: "prose") { v =>
+                    v.h1 { v => v.text("Documentation") }
+                    v.p(class: "lead") { v => v.text("Everything the dashboard does, in the order you meet it.") }
+                    sec_quickstart(mut v)
+                    sec_providers(mut v)
+                    sec_combos(mut v)
+                    sec_keys(mut v)
+                    sec_clients(mut v)
+                    sec_endpoints(mut v)
+                    sec_plugins(mut v)
+                    sec_operations(mut v)
+                    sec_troubleshooting(mut v)
+                    sec_faq(mut v)
+                }
+            }
+        }
+        footer(mut v)
+    }
+}

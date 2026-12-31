@@ -214,7 +214,9 @@ pub fn models_probe(move p: ProviderRow) -> http.ClientRequest {
 }
 
 pub fn upstream_request(move p: ProviderRow, url: str, body: [u8]) -> http.ClientRequest {
-    let r = http.ClientRequest.post(url).with_bytes_body(std.slice.to_vec(body))
+    // Default ClientTimeout is 30 s idle / 60 s total: a long tool-call generation or any stream past 60 s
+    // was aborted mid-body (client sees a truncated body). Streaming profile: no total ceiling, 60 s idle.
+    let r = http.ClientRequest.post(url).with_bytes_body(std.slice.to_vec(body)).with_timeout(http.ClientTimeout.streaming())
     let hdrs: Vec<(str, str)> = [("Content-Type", "application/json")]
     let api_key = p.api_key.clone()
     if p.auth_header == "x-api-key" {
@@ -518,6 +520,14 @@ test "combo_pick property: over k*total turns each entry is picked exactly k*wei
     assert counts[0u64] == 6i64 && counts[1u64] == 18i64 && counts[2u64] == 12i64
     // current weights stay bounded by total (smooth WRR invariant)
     for c in cw.clone() { assert c <= total && c >= 0i64 }
+}
+
+test "upstream_request: streaming timeout (no total ceiling, idle 60 s, headers 120 s)" {
+    let p = ProviderRow { id: "p".clone(), name: "p".clone(), base_url: "http://127.0.0.1:9".clone(), api_key: "k".clone(), dialect: "openai".clone(), auth_header: "bearer".clone(), models: "[]".clone(), extra_headers: "{}".clone(), proxy_url: "".clone(), priority: 1i64, is_active: 1i64, kind: "llm".clone(), created_at: "".clone(), updated_at: "".clone() }
+    let r = upstream_request(move p, "http://127.0.0.1:9/v1/chat/completions", std.bytes.of_str("{}"))
+    assert(r.timeout.total_ms == 0u64)
+    assert(r.timeout.idle_ms == 60_000u64)
+    assert(r.timeout.headers_ms == 120_000u64)
 }
 
 test "breaker_state: ok / failing / open" {

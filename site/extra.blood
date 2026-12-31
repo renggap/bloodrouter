@@ -1,0 +1,60 @@
+/// 404 page. Built like the others; excluded from the sitemap by main.blood.
+namespace site
+
+pub fn not_found(css: str, logo_url: str) -> str {
+    let head = page_head("Page not found: bloodrouter", "That page does not exist.", ORIGIN, true)
+    head.styles = css
+    web.page(head) { v =>
+        skip_link(mut v)
+        header(true, logo_url, mut v)
+        v.main_el(class: "page", id: "main") { v =>
+            v.section(class: "k404") { v =>
+                v.div(class: "container") { v =>
+                    v.h1 { v => v.text("404") }
+                    v.p { v => v.text("No such page. The gateway is fine.") }
+                    v.div(class: "hero__cta") { v =>
+                        v.link("/", class: "btn btn--primary") { v => v.text("Home") }
+                        v.link("/docs/", class: "btn btn--ghost") { v => v.text("Docs") }
+                    }
+                }
+            }
+        }
+        footer(mut v)
+    }
+}
+
+/// Plain-text summary for LLM agents. Served as text/plain; also linked from every page head.
+pub fn llms_txt() -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# bloodrouter\n\n")
+    b.push_str("${DESCRIPTION}\n\n")
+    b.push_str("Site: ${ORIGIN}\nRepo: ${REPO}\nDocs: ${ORIGIN}/docs/\nChangelog: ${ORIGIN}/changelog/\nLicense: MIT (${LICENSE_URL})\nVersion: ${VERSION}\n\n")
+    b.push_str("## Install\n\nLinux x86_64 with systemd:\n\n")
+    b.push_str("    ${INSTALL_CMD}\n\nManual:\n\n    ${MANUAL_CMD}\n\nDashboard: ${DASHBOARD_URL} (set the password on first visit).\n\n")
+    b.push_str("## Use\n\nOpenAI dialect: POST /v1/chat/completions, Authorization: Bearer br-...\nAnthropic dialect: POST /v1/messages, Authorization: Bearer br-... (x-api-key also accepted)\nGET /v1/models lists every active provider's models plus combos.\n\n")
+    b.push_str("curl:\n\n    ${SNIPPET_CURL}\n\nOpenAI SDK (Python):\n\n    ${SNIPPET_OPENAI}\n\nAnthropic SDK (Python):\n\n    ${SNIPPET_ANTHROPIC}\n\n")
+    b.push_str("## Concepts\n\n- Provider: one OpenAI- or Anthropic-compatible endpoint (base_url, dialect, auth header, key, models). No vendor list.\n- Model routing: the client's `model` names a provider model or a combo.\n- Combo: ordered provider+model steps; fallback, round-robin or weighted start; the rest are fallbacks.\n- Circuit breaker: three 5xx in a row opens a provider for 60 s.\n- Keys: br- keys, optional ACL (providers, combos, kinds), stored hashed, shown once.\n- Cross-dialect: OpenAI client to Anthropic provider and vice versa, streaming included. Upstream 4xx bodies pass through verbatim.\n- Plugins: Ponytail, Caveman, RTK skill text prepended to system prompts; Loop Guard breaks repeated tool-call loops.\n- Usage: every request logged with prompt/completion tokens; daily and monthly aggregates kept.\n\n")
+    b.push_str("## Footprint\n\n")
+    let stats = footprint()
+    for i in 0..stats.len() {
+        let s = stats[i]
+        b.push_str("- ${s.value} ${s.label}: ${s.note}\n")
+    }
+    b.push_str("\n## Endpoints\n\n")
+    let eps = endpoints()
+    for i in 0..eps.len() {
+        let e = eps[i]
+        b.push_str("- ${e.method} ${e.path}: ${e.body}\n")
+    }
+    b.push_str("\n## FAQ\n\n")
+    let qs = faqs()
+    for i in 0..qs.len() {
+        let f = qs[i]
+        b.push_str("### ${f.q}\n${f.a}\n\n")
+    }
+    b.to_str()?
+}
+
+pub fn webmanifest() -> str {
+    "{\"name\":\"bloodrouter\",\"short_name\":\"bloodrouter\",\"start_url\":\"/\",\"display\":\"standalone\",\"background_color\":\"#111827\",\"theme_color\":\"#111827\",\"icons\":[{\"src\":\"/favicon.svg\",\"sizes\":\"any\",\"type\":\"image/svg+xml\"}]}\n"
+}

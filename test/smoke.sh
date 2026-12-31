@@ -33,6 +33,8 @@ grep -q '"content":"hello "' $OUT/stream.txt && { echo "ok   stream chunk 1"; pa
 grep -q '"content":"mock-1"' $OUT/stream.txt && { echo "ok   stream chunk 3"; pass=$((pass+1)); } || { echo "FAIL chunk 3"; fail=$((fail+1)); }
 grep -q 'data: \[DONE\]' $OUT/stream.txt && { echo "ok   stream DONE"; pass=$((pass+1)); } || { echo "FAIL DONE"; fail=$((fail+1)); }
 echo "--- non-stream"; curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-1","messages":[{"role":"user","content":"hi"}]}' | chk "non-stream passthrough" '"content":"hello from mock-1"'
+# Body over http's 1 MiB server default must pass on /v1 (multi-image + long-context requests).
+echo "--- big body (2 MiB)"; printf '{"model":"mock-1","messages":[{"role":"user","content":"%s"}]}' "$(head -c 2097152 /dev/zero | tr '\\0' 'a')" > $OUT/big.json; curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' --data-binary @$OUT/big.json $B/v1/chat/completions | chk "2 MiB body accepted" '"content":"hello from mock-1"'
 echo "--- unknown model"; curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"nope"}' | chk "unknown model -> 404" 'no provider for model nope'
 echo "--- anthropic client -> openai provider (non-stream)"; curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/messages -d '{"model":"mock-1","max_tokens":10,"system":"sys","messages":[{"role":"user","content":"hi"}]}' | chk "o2c non-stream" '"type":"message","role":"assistant","model":"mock-1"'
 curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/messages -d '{"model":"mock-1","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}' | chk "o2c non-stream content" '"content":[{"type":"text","text":"hello from mock-1"}]'
@@ -138,4 +140,8 @@ curl -s -b $J $B/api/usage?page=2 | chk "usage ?page=2 parsed" '"page":2'
 curl -s -b $J $B/api/usage?page=abc | chk "usage bad page -> 1" '"page":1'
 curl -s -b $J -c $J -X POST $B/api/logout | chk "logout" '"ok":true'
 curl -s -b $J $B/api/providers | chk "after logout -> 401" '"error":"unauthenticated"'
+# 35 s silent gap mid-stream: the old default 30 s idle timeout aborted the upstream here (client saw a truncated body).
+# Last: it adds a usage row, and the usage checks above depend on row order.
+echo "--- stream slow gap (35 s)"; curl -sN --max-time 60 -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-slow","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}' > $OUT/slow.txt
+[ "$(wc -c < $OUT/slow.txt)" -gt 0 ] && grep -q 'data: \[DONE\]' $OUT/slow.txt && { echo "ok   slow gap stream DONE"; pass=$((pass+1)); } || { echo "FAIL slow gap stream"; head -c 300 $OUT/slow.txt; fail=$((fail+1)); }
 echo "passed=$pass failed=$fail"; [[ $fail -eq 0 ]]

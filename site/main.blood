@@ -1,0 +1,79 @@
+/// Build entry: `blood build site.main -o target/site-build && target/site-build [out_dir]`.
+/// Default out_dir `../target/site-dist` relative to the repo root (scripts/site.sh runs from there).
+/// Static output, no server, no WASM: Cloudflare Pages serves the directory.
+namespace site
+
+fn require_file(path: str, hint: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        return true
+    }
+    std.sys.Stdio.eprintln("site build failed: missing required file '${path}'")
+    std.sys.Stdio.eprintln("  hint: ${hint}")
+    false
+}
+
+/// Version from the root package.blood, so the site never drifts from what the binary reports.
+fn root_version() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("package.blood")?
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("version:") {
+            // `version: "x.y.z"` -> the quoted part
+            let parts = line.split("\"")
+            if parts.len() > 1u64 {
+                return parts[1].clone()
+            }
+        }
+    }
+    ""
+}
+
+fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let out_dir = if args.len() > 0u64 { args[0].clone() } else { "../target/site-dist" }
+
+    if !require_file("site/styles.css", "run from the repo root")? {
+        return false
+    }
+    let pkg_version = root_version()?
+    if pkg_version != VERSION {
+        std.sys.Stdio.eprintln("site build failed: site/content.blood VERSION=${VERSION} but package.blood version=${pkg_version}; bump both")
+        return false
+    }
+
+    let site = web_build.Site.new(out_dir)
+    site.origin = ORIGIN
+    site.public_dir = "site/public"
+    site.tap_file = "site/js/blood-tap.min.js"
+
+    let css_url = site.add_asset("styles.css", "site/styles.css")?
+    let logo_url = site.add_asset("logo.svg", "assets/logo.svg")?
+
+    site.add_html("/", home(css_url, site.canonical("/"), logo_url))
+    site.add_html("/docs/", docs(css_url, site.canonical("/docs/"), logo_url))
+    site.add_html("/changelog/", changelog(css_url, site.canonical("/changelog/"), logo_url))
+    site.add_html("/404.html", not_found(css_url, logo_url), in_sitemap: false)
+    site.add_raw("llms.txt", llms_txt()?)
+    site.add_raw("site.webmanifest", webmanifest())
+
+    let rep = site.build()?
+    std.sys.Stdio.write_out(rep.format_table())?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok = try { run_build()? } catch {
+            std.sys.IoError => {
+                std.sys.Stdio.eprintln("site build failed: io error")
+                false
+            }
+            std.Malformed => {
+                std.sys.Stdio.eprintln("site build failed: malformed text")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

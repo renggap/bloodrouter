@@ -4,7 +4,7 @@
 // Echoes back Authorization header in the first chunk so tests can verify key injection.
 const port = 9091;
 Bun.serve({
-  port, hostname: "127.0.0.1",
+  port, hostname: "127.0.0.1", idleTimeout: 120, // mock-slow streams a 35 s silent gap; Bun's default 10 s would cut the mock itself
   async fetch(req) {
     const u = new URL(req.url);
     if (u.pathname === "/v1/models") {
@@ -34,11 +34,12 @@ Bun.serve({
     const enc = new TextEncoder();
     const includeUsage = !!body.stream_options?.include_usage;
     const chunk = (delta, finish, usage) => `data: ${JSON.stringify({ id: "chatcmpl-mock", object: "chat.completion.chunk", model, choices: [{ index: 0, delta, finish_reason: finish ?? null }], ...(usage ? { usage } : {}) })}\n\n`;
+    const gapMs = model === "mock-slow" ? 35_000 : 200;
     const stream = new ReadableStream({
       async start(c) {
         c.enqueue(enc.encode(`data: ${JSON.stringify({ auth, sys, last })}\n\n`));
         c.enqueue(enc.encode(chunk({ role: "assistant", content: "hello " })));
-        await Bun.sleep(200);
+        await Bun.sleep(gapMs);
         c.enqueue(enc.encode(chunk({ content: "from " })));
         await Bun.sleep(200);
         c.enqueue(enc.encode(chunk({ content: model })));

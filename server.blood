@@ -97,6 +97,10 @@ fn clear_cookie() -> str {
 // ponytail: no peer addr in http.RequestMeta on 0.0.26, so the login limiter is
 // global (one admin). Key by conn/peer when the http pkg exposes it.
 const LIMITER_KEY: str = "_"
+// http's server default body cap is 1 MiB; multi-image + long-context chat bodies exceed it (413).
+fn v1_policy() -> http.RoutePolicy {
+    http.RoutePolicy { max_body: Option<u64>.Some(16u64 * 1024u64 * 1024u64) }
+}
 
 // POST /api/login. Body: {"password": "..."}.
 pub fn handle_login(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, Auth } fails { sql.Error, std.os.Errno } {
@@ -207,9 +211,9 @@ pub layer Api: http.Exchange needs {
         b.add(.Post, "/api/update/apply", R_UPDATE_APPLY)?
         // No catch-all patterns: the router rejects a `{param}` sibling of a literal at the same
         // segment, so gateway routes are listed explicitly and everything else falls to 404.
-        b.add(.Post, "/v1/chat/completions", R_V1_CHAT)?
-        b.add(.Post, "/v1/messages", R_V1_MESSAGES)?
-        b.add(.Post, "/v1/responses", R_V1_RESPONSES)?
+        b.add(.Post, "/v1/chat/completions", R_V1_CHAT, v1_policy())?
+        b.add(.Post, "/v1/messages", R_V1_MESSAGES, v1_policy())?
+        b.add(.Post, "/v1/responses", R_V1_RESPONSES, v1_policy())?
         b.add(.Get, "/v1/models", R_V1_MODELS)?
     }
 

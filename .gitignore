@@ -9,3 +9,7 @@ data/
 bloodrouter.prev
 bloodrouter.new
 SHA256SUMS.new
+
+# local scratch
+.jcode-scratch/
+.wrangler/

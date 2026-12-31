@@ -4,7 +4,7 @@ namespace bloodrouter
 
 // Single source of truth for the running build. Must equal package.blood version: scripts/release.sh refuses
 // to cut a release otherwise and test/smoke.sh asserts /api/update/check reports it.
-pub const VERSION: str = "0.1.10"
+pub const VERSION: str = "0.1.11"
 
 const REPO: str = "renggap/bloodrouter"
 const RELEASES_URL: str = "https://api.github.com/repos/${REPO}/releases/latest"

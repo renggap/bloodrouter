@@ -6,7 +6,7 @@ db.exec("PRAGMA busy_timeout=5000");
 const pid = process.argv[3] ?? "prov-mock";
 db.query(`INSERT INTO providers (id,name,base_url,api_key,dialect,auth_header,models,extra_headers,proxy_url,priority,is_active,kind,created_at,updated_at)
   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET base_url=excluded.base_url, api_key=excluded.api_key, models=excluded.models, is_active=excluded.is_active`)
-  .run(pid, "Mock", "http://127.0.0.1:9091", "sk-upstream-secret", "openai", "bearer", JSON.stringify(["mock-1"]), "{}", "", 10, 1, "llm", now, now);
+  .run(pid, "Mock", "http://127.0.0.1:9091", "sk-upstream-secret", "openai", "bearer", JSON.stringify(["mock-1", "mock-slow"]), "{}", "", 10, 1, "llm", now, now);
 db.query(`INSERT INTO providers (id,name,base_url,api_key,dialect,auth_header,models,extra_headers,proxy_url,priority,is_active,kind,created_at,updated_at)
   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET base_url=excluded.base_url, api_key=excluded.api_key, models=excluded.models, is_active=excluded.is_active`)
   .run("prov-claude", "ClaudeMock", "http://127.0.0.1:9091", "sk-ant-upstream", "anthropic", "x-api-key", JSON.stringify(["mock-claude"]), "{}", "", 5, 1, "llm", now, now);

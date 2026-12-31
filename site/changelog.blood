@@ -1,0 +1,40 @@
+/// Changelog page: hand-maintained list from content.blood.
+namespace site
+
+pub fn changelog(css: str, canonical: str, logo_url: str) -> str {
+    let head = page_head("Changelog: bloodrouter", "Every bloodrouter release with its changes.", canonical, false)
+    head.styles = css
+    web.page(head) { v =>
+        skip_link(mut v)
+        header(true, logo_url, mut v)
+        v.main_el(class: "page", id: "main") { v =>
+            v.div(class: "container container--narrow") { v =>
+                v.el("article", class: "prose") { v =>
+                    v.h1 { v => v.text("Changelog") }
+                    v.p(class: "lead") { v =>
+                        v.text("Newest first. Tags and binaries live on ")
+                        v.link("${REPO}/releases") { v => v.text("GitHub Releases") }
+                        v.text("; the dashboard's Update page installs them.")
+                    }
+                    let items = versions()
+                    for i in 0..items.len() {
+                        let ver = items[i]
+                        v.section(class: "log") { v =>
+                            v.el("h2") { v =>
+                                v.el("span", class: "badge") { v => v.text(ver.tag) }
+                                v.text(" ")
+                                v.el("span", class: "log__date") { v => v.text(ver.date) }
+                            }
+                            v.el("ul") { v =>
+                                for j in 0..ver.notes.len() {
+                                    v.el("li") { v => v.text(ver.notes[j]) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        footer(mut v)
+    }
+}
