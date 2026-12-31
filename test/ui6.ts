@@ -1,6 +1,6 @@
 // E2E for the six dashboard UI tasks (logo, version chip, models newline, combo builder, provider switch, drag priority).
-// Runs against an ISOLATED instance, never prod: build to a scratch dir, run it with PORT=20994 BLOODROUTER_DB=<scratch db>,
-// then `bun test/ui6.ts [base] [password]`. Wipe that scratch db first (setup path is exercised).
+// Runs against an ISOLATED instance, never prod. test/e2e.sh wipes the scratch db and restarts the instance before
+// this runs: assertions count only the providers created here (3) and exercise the setup path.
 // 1 login logo  2 version chip beside changelog  3 models newline/comma  4 combo builder  5 provider switch  6 drag priority
 const base = process.argv[2] ?? "http://127.0.0.1:20994", PW = process.argv[3] ?? "e2e-pass-6";
 const PORT = 9336, PROF = require("os").tmpdir() + "/bloodrouter-chrome-prof6";

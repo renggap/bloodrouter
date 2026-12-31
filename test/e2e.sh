@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
-# e2e chain for release: smoke (isolated db/port), then dashboard ui.ts + ui6.ts + ui-plugins.ts with mock upstream alive.
+# e2e chain for release: smoke (isolated db/port), then dashboard ui.ts + ui-plugins.ts on the seeded db, then ui6.ts
+# on a FRESH db (its assertions assume only the providers it creates itself, and it exercises the setup path).
 set -u
 cd "$(dirname "$0")/.."
 export OUT=/tmp/bloodrouter-test PORT=20995; mkdir -p "$OUT"; export BLOODROUTER_DB=$OUT/bloodrouter.db
+# BR: binary under test. Default ./bloodrouter (release build in repo root); never point at a running prod path.
+BR_BIN=${BR_BIN:-./bloodrouter}
 pkill -f "test/mock-upstream.js" 2>/dev/null; sleep 0.3
 bash test/smoke.sh > "$OUT/smoke.txt" 2>&1; echo "smoke: $(tail -1 "$OUT/smoke.txt")"
 bun test/mock-upstream.js > "$OUT/mock.log" 2>&1 & MOCK=$!
-./bloodrouter > "$OUT/br.log" 2>&1 & BR=$!
+start_br() { "$BR_BIN" > "$OUT/br.log" 2>&1 & BR=$!; sleep 1.5; }
+start_br
 trap 'kill $BR $MOCK 2>/dev/null' EXIT
-sleep 1.5
-for t in "ui.ts http://127.0.0.1:20995" "ui6.ts http://127.0.0.1:20995 smoke-pass-1" "ui-plugins.ts http://127.0.0.1:20995"; do
+for t in "ui.ts http://127.0.0.1:20995" "ui-plugins.ts http://127.0.0.1:20995"; do
   echo "=== $t"; PW=smoke-pass-1 bun test/$t 2>&1 | grep -v "^ok "
 done
+# ui6: fresh instance. Wipe the db (NOT data/: $BLOODROUTER_DB lives in $OUT), restart, setup happens inside ui6.
+kill $BR 2>/dev/null; wait $BR 2>/dev/null; rm -f "$BLOODROUTER_DB"*; start_br
+echo "=== ui6.ts http://127.0.0.1:20995 e2e-pass-6"; bun test/ui6.ts http://127.0.0.1:20995 e2e-pass-6 2>&1 | grep -v "^ok "

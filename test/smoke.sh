@@ -12,7 +12,8 @@ pkill -f "test/mock-upstream.js" 2>/dev/null; sleep 0.3
 rm -f "$BLOODROUTER_DB"*
 bun test/mock-upstream.js > $OUT/mock.log 2>&1 &
 MOCK=$!
-./bloodrouter > "$LOG" 2>&1 &
+# BR_BIN: binary under test (default ./bloodrouter in repo root). Never point at a running prod path.
+"${BR_BIN:-./bloodrouter}" > "$LOG" 2>&1 &
 BR=$!
 trap 'kill $BR $MOCK 2>/dev/null' EXIT
 sleep 1.2
@@ -74,6 +75,12 @@ curl -s -c $J -H 'content-type: application/json' $B/api/setup -d '{"password":"
 curl -s -b $J -H 'content-type: application/json' $B/api/login -d '{"password":"wrong-pass"}' | chk "wrong password -> 401" 'wrong password'
 curl -s -c $J -H 'content-type: application/json' $B/api/login -d '{"password":"smoke-pass-1"}' | chk "login" '"ok":true'
 curl -s -b $J $B/api/update/check | chk "running version == package.blood (update.blood VERSION bumped)" '"current":"'$(sed -n 's/.*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -1)'"'
+# a new build must not reuse the previous build's cached GitHub lookup (cache key carries VERSION)
+VER=$(sed -n 's/.*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -1)
+bun -e 'const {Database}=require("bun:sqlite");const d=new Database(process.argv[1]);d.exec("PRAGMA busy_timeout=5000");const now=Math.floor(Date.now()/1000);for(const [k,v] of [["release_feed","https://api.github.com/repos/renggap/bloodrouter/releases/latest"],["checked_at",String(now)],["release",JSON.stringify({tag_name:"v0.0.1",body:"stale",html_url:"",published_at:"",assets:[]})]])d.query("INSERT INTO kv (scope,key,value) VALUES (?,?,?) ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value").run("update",k,v)' "$BLOODROUTER_DB"
+curl -s -b $J $B/api/update/check > $OUT/upd.json
+grep -q '"latest":"v0.0.1"' $OUT/upd.json && { echo "FAIL stale cache reused across versions"; fail=$((fail+1)); } || { echo "ok   update cache invalidated when VERSION changes"; pass=$((pass+1)); }
+grep -q "$VER" <(bun -e 'const {Database}=require("bun:sqlite");console.log(new Database(process.argv[1],{readonly:true}).query("SELECT value FROM kv WHERE scope=\"update\" AND key=\"release_feed\"").get()?.value??"")' "$BLOODROUTER_DB") && { echo "ok   release_feed cache key carries VERSION"; pass=$((pass+1)); } || { echo "FAIL release_feed key has no VERSION"; fail=$((fail+1)); }
 echo "--- plugins"; curl -s -b $J $B/api/plugins | chk "plugins list (all off)" '"id":"ponytail","name":"Ponytail"'
 curl -s -b $J -H 'content-type: application/json' $B/api/plugins/toggle -d '{"id":"ponytail","enabled":true,"variant":"lite"}' | chk "plugin enable" '"enabled":true,"variant":"lite"'
 curl -sN -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-1","stream":true,"messages":[{"role":"user","content":"hi"}]}' | grep -oF '<plugin name=\"Ponytail\">' | chk "plugin injected into system prompt (openai client)" '<plugin name=\"Ponytail\">'

@@ -4,7 +4,7 @@ namespace bloodrouter
 
 // Single source of truth for the running build. Must equal package.blood version: scripts/release.sh refuses
 // to cut a release otherwise and test/smoke.sh asserts /api/update/check reports it.
-pub const VERSION: str = "0.1.5"
+pub const VERSION: str = "0.1.6"
 
 const REPO: str = "renggap/bloodrouter"
 const RELEASES_URL: str = "https://api.github.com/repos/${REPO}/releases/latest"
@@ -156,7 +156,9 @@ fn latest_release() -> (Option<ReleaseInfo>, str) needs { sql.Db, std.sys.Clock,
     let cached_feed = try { kv_str("update", "release_feed")? } catch {
         _ => "",
     }
-    if cached != "" && cached_at != "" && cached_feed == feed {
+    // Cache key = feed + running version: a new build never reuses the previous build's lookup.
+    let feed_key = "${feed} ${VERSION}"
+    if cached != "" && cached_at != "" && cached_feed == feed_key {
         let age = now - (std.num.parse_i64(cached_at) ?? 0i64)
         if age >= 0i64 && age < CHECK_TTL_S {
             let r = parse_release(jparse(std.bytes.of_str(cached)))
@@ -181,7 +183,7 @@ fn latest_release() -> (Option<ReleaseInfo>, str) needs { sql.Db, std.sys.Clock,
     if r.tag == "" {
         return (.None, "no release tag")
     }
-    let _ = try { kv_set("update", "release_feed", feed.clone())? } catch {
+    let _ = try { kv_set("update", "release_feed", feed_key)? } catch {
         _ => (),
     }
     let _ = try { kv_set("update", "release", jencode(v))? } catch {
@@ -210,8 +212,8 @@ pub fn handle_update_check(_req: http.Request) -> http.Response needs { sql.Db, 
 
 // POST /api/update/apply (session required). Downloads the asset next to the running binary, verifies
 // sha256 against SHA256SUMS, keeps the previous binary as .prev, then schedules a restart.
-// Extra curl flags for the release download. Empty in production. A test build (BR_TEST_CA set) points curl at
-// the same test CA so the fake release server can be a local https endpoint.
+// Extra curl flags for the release download. Empty in production; BR_TEST_CA points curl at a custom CA for
+// local fake-release e2e runs (no longer changes the binary's own TLS stack).
 pub shareable service DlOpts {
     fn extra() -> str
 }

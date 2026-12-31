@@ -1,17 +1,15 @@
 Package {
     name: "bloodrouter"
-    version: "0.1.5"
+    version: "0.1.6"
     src: "."
     entry: "bloodrouter.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
-        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
-        Dep { name: "tls.openssl", source: .Blood, caps: [.Fs, .Net, .Random], allow_ffi: true }
-        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "fe2e5533e2b62fe3bba2ee3dc16521279a2ce63a", path: "pkg/web" } }
-        Dep { name: "web.http", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "fe2e5533e2b62fe3bba2ee3dc16521279a2ce63a", path: "pkg/web/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
     ]
 }

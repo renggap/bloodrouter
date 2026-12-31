@@ -5,7 +5,7 @@
 # bloodrouter
 
 AI gateway for **custom providers only**: any OpenAI- or Anthropic-compatible endpoint you point it at.
-100% [Blood](https://github.com/anomalyco/blood) 0.0.26. Single password, dashboard on `:20130`.
+100% [Blood](https://github.com/anomalyco/blood) 0.0.28. Single password, dashboard on `:20130`.
 
 > [!NOTE]
 > **Tiny footprint.** 7.6 MB binary, single thread, **18 MB RSS idle, unchanged after 600 streamed requests at 50 concurrency**. Runs on the smallest VPS. See [Footprint](#footprint).
@@ -39,7 +39,7 @@ curl -L -o bloodrouter https://github.com/renggap/bloodrouter/releases/latest/do
 chmod +x bloodrouter && ./bloodrouter        # data/bloodrouter.db next to the binary, :20130
 ```
 
-From source (needs [Blood](https://github.com/anomalyco/blood) 0.0.26):
+From source (needs [Blood](https://github.com/anomalyco/blood) 0.0.28):
 
 ```
 blood build -o bloodrouter && ./bloodrouter
@@ -87,8 +87,8 @@ Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`
 
 ```
 blood check
-blood test         # 33 unit (auth, json, stream, translate, xlate, plugins)
-bash test/e2e.sh   # everything: smoke (77 curl checks) then dashboard ui.ts / ui6.ts / ui-plugins.ts via headless chrome CDP
+blood test         # 34 unit (auth, json, stream, translate, xlate, plugins)
+bash test/e2e.sh   # everything: smoke (80 curl checks), dashboard ui.ts / ui-plugins.ts on the seeded db, ui6.ts on a fresh db, via headless chrome CDP
 ```
 
 Smoke needs `bun`, `curl` and `google-chrome`. Everything runs on an isolated instance: port `20995`, db in `$OUT` (default `${TMPDIR:-/tmp}/bloodrouter-test`) via `BLOODROUTER_DB`/`PORT`. It never touches `data/bloodrouter.db` or the systemd service on `:20130`. (Before 0.1.4 the smoke script wiped `data/` and killed `./bloodrouter` by name; running it on the live box deleted the production db.)
@@ -107,4 +107,4 @@ Built with [Blood](https://github.com/anomalyco/blood). Dashboard styling after 
 
 ## Not built
 
-Images/audio, round-robin combos, cost tracking, per-IP login limit (limiter is global, `http.RequestMeta` exposes no peer addr on 0.0.26), blood-web client.
+Images/audio, round-robin combos, cost tracking, per-IP login limit (limiter is global, `http.RequestMeta` exposes no peer addr), blood-web client.
