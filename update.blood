@@ -2,8 +2,9 @@
 // swap the running binary in place (download -> sha256 -> rename) before systemd restarts the unit.
 namespace bloodrouter
 
-// Single source of truth for the running build. package.blood must match (test/smoke.sh asserts it).
-pub const VERSION: str = "0.1.3"
+// Single source of truth for the running build. Must equal package.blood version: scripts/release.sh refuses
+// to cut a release otherwise and test/smoke.sh asserts /api/update/check reports it.
+pub const VERSION: str = "0.1.5"
 
 const REPO: str = "renggap/bloodrouter"
 const RELEASES_URL: str = "https://api.github.com/repos/${REPO}/releases/latest"
