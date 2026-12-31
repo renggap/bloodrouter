@@ -56,6 +56,14 @@ pub struct ProviderPriority { id: str = "", priority: i64 = 0i64 }
 pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, Breaker, http.Client } fails { sql.Error, std.os.Errno } {
     let rid = meta.route_id
     let m = http.Request.method(req)
+    if rid == R_PLUGINS { return http.Response.json(200u16, PluginList { items: plugins_list()? }) }
+    if rid == R_PLUGIN_TOGGLE {
+        let d: PluginToggleReq = try { req.json<PluginToggleReq>()? } catch {
+            _ => return json_err(400u16, "bad json"),
+        }
+        if plugin_set(d.id.clone(), d.enabled, d.variant.clone())? { return http.Response.json(200u16, PluginList { items: plugins_list()? }) }
+        return json_err(404u16, "no such plugin")
+    }
     if rid == R_PROVIDER_TOGGLE {
         let d: ToggleReq = try { req.json<ToggleReq>()? } catch {
             _ => return json_err(400u16, "bad json"),

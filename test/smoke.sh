@@ -5,14 +5,19 @@ shopt -s lastpipe  # last pipe stage runs in this shell, so chk's pass/fail coun
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 OUT=${OUT:-${TMPDIR:-/tmp}/bloodrouter-test}; mkdir -p "$OUT"; LOG=$OUT/br.log
-pkill -f "^\./bloodrouter$" 2>/dev/null; pkill -f "test/mock-upstream.js" 2>/dev/null; sleep 0.3
-rm -f data/bloodrouter.db*
+# Isolated instance: own port + db (BLOODROUTER_DB/PORT are read by server.blood). Never touches data/ or a
+# systemd-run bloodrouter on :20130; the old `rm -f data/*.db` + `pkill ./bloodrouter` wiped the live db once.
+export PORT=${PORT:-20995} BLOODROUTER_DB=$OUT/bloodrouter.db
+pkill -f "test/mock-upstream.js" 2>/dev/null; sleep 0.3
+rm -f "$BLOODROUTER_DB"*
 bun test/mock-upstream.js > $OUT/mock.log 2>&1 &
 MOCK=$!
-(nohup ./bloodrouter > "$LOG" 2>&1 &)
+./bloodrouter > "$LOG" 2>&1 &
+BR=$!
+trap 'kill $BR $MOCK 2>/dev/null' EXIT
 sleep 1.2
-bun test/seed.ts data/bloodrouter.db || { echo "seed failed"; exit 1; }
-B=localhost:20130
+bun test/seed.ts "$BLOODROUTER_DB" || { echo "seed failed"; exit 1; }
+B=localhost:$PORT
 pass=0; fail=0
 chk() { # chk <name> <want-substr> ; reads body from stdin
   local name=$1 want=$2; local body; body=$(cat)
@@ -50,23 +55,39 @@ grep -q '"prompt_tokens":5,"completion_tokens":2' $OUT/c2o.txt && { echo "ok   c
 grep -q 'data: \[DONE\]' $OUT/c2o.txt && { echo "ok   c2o stream DONE"; pass=$((pass+1)); } || { echo "FAIL c2o DONE"; fail=$((fail+1)); }
 grep -q 'event: message_start' $OUT/c2o.txt && { echo "FAIL c2o leaked anthropic event"; fail=$((fail+1)); }
 echo "--- upstream error passthrough"; curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-claude",' | head -c 200 | chk "bad body -> 400" 'invalid JSON body'
+curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-fail","messages":[{"role":"user","content":"hi"}]}' | chk "upstream 500 passes through verbatim" 'mock exploded'
 echo "--- combos + breaker"; for i in 1 2 3; do curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-combo","messages":[{"role":"user","content":"hi"}]}' > $OUT/combo.txt; done
-grep -q 'mock exploded' $OUT/combo.txt && { echo "ok   combo tries prov-fail first, 500 passthrough"; pass=$((pass+1)); } || { echo "FAIL combo first"; head -c 300 $OUT/combo.txt; fail=$((fail+1)); }
+grep -q 'mock exploded' $OUT/combo.txt && { echo "FAIL combo leaked head 500 instead of retrying next step"; fail=$((fail+1)); } || { echo "ok   combo: head 500 -> retry next step in-flight"; pass=$((pass+1)); }
 curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-combo","messages":[{"role":"user","content":"hi"}]}' | chk "combo breaker open -> fallback to prov-claude" '"model":"mock-claude","choices":[{"index":0,"message":{"role":"assistant","content":"claude says sk-ant-upstream"}'
 curl -s -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-fail","messages":[{"role":"user","content":"hi"}]}' | chk "direct model: breaker open -> 404" 'no provider for model mock-fail'
-echo "--- usage logged"; bun -e 'const {Database}=require("bun:sqlite");const d=new Database("data/bloodrouter.db",{readonly:true});console.log(JSON.stringify(d.query("SELECT provider,model,api_key_name,status,prompt_tokens,completion_tokens FROM usage_history ORDER BY id").all()))' > $OUT/usage.json
+echo "--- usage logged"; bun -e 'const {Database}=require("bun:sqlite");const d=new Database(process.env.BLOODROUTER_DB,{readonly:true});console.log(JSON.stringify(d.query("SELECT provider,model,api_key_name,status,prompt_tokens,completion_tokens FROM usage_history ORDER BY id").all()))' > $OUT/usage.json
 chk "usage rows" '"provider":"Mock"' < $OUT/usage.json
 chk "usage tokens: passthrough non-stream" '"model":"mock-1","api_key_name":"test","status":"ok","prompt_tokens":3,"completion_tokens":4' < $OUT/usage.json
 chk "usage tokens: passthrough stream (2nd row)" '"status":"ok","prompt_tokens":3,"completion_tokens":4},{"provider":"Mock","model":"mock-1","api_key_name":"test","status":"ok","prompt_tokens":3,"completion_tokens":4}' < $OUT/usage.json
 chk "usage tokens: cross-dialect" '"model":"mock-claude","api_key_name":"test","status":"ok","prompt_tokens":5,"completion_tokens":2' < $OUT/usage.json
 chk "usage status: upstream 500" '"status":"upstream 500"' < $OUT/usage.json
 echo "--- dashboard UI + API"; curl -s $B/ | chk "index html" '<main id=main></main><footer>Built with <a href=https://github.com/anomalyco/blood'
-curl -s $B/ | chk "footer credits" 'JokoUI</a> (MIT).</footer><div id=msg></div><script>const $='
+curl -s $B/ | chk "footer credits + changelog modal" 'JokoUI</a> (MIT).</footer><div class=modal id=cl-modal aria-hidden=true>'
 J=$OUT/cj; rm -f $J
 curl -s $B/api/providers | chk "unauth -> 401" '"error":"unauthenticated"'
 curl -s -c $J -H 'content-type: application/json' $B/api/setup -d '{"password":"smoke-pass-1"}' | chk "setup" '"ok":true'
 curl -s -b $J -H 'content-type: application/json' $B/api/login -d '{"password":"wrong-pass"}' | chk "wrong password -> 401" 'wrong password'
 curl -s -c $J -H 'content-type: application/json' $B/api/login -d '{"password":"smoke-pass-1"}' | chk "login" '"ok":true'
+echo "--- plugins"; curl -s -b $J $B/api/plugins | chk "plugins list (all off)" '"id":"ponytail","name":"Ponytail"'
+curl -s -b $J -H 'content-type: application/json' $B/api/plugins/toggle -d '{"id":"ponytail","enabled":true,"variant":"lite"}' | chk "plugin enable" '"enabled":true,"variant":"lite"'
+curl -sN -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-1","stream":true,"messages":[{"role":"user","content":"hi"}]}' | grep -oF '<plugin name=\"Ponytail\">' | chk "plugin injected into system prompt (openai client)" '<plugin name=\"Ponytail\">'
+curl -sN -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/messages -d '{"model":"mock-claude","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}' | grep -oF '<plugin name=\"Ponytail\">' | chk "plugin injected (anthropic client -> anthropic provider)" '<plugin name=\"Ponytail\">'
+curl -s -b $J -H 'content-type: application/json' $B/api/plugins/toggle -d '{"id":"nope","enabled":true}' | chk "unknown plugin -> 404" 'no such plugin'
+curl -s -b $J -H 'content-type: application/json' $B/api/plugins/toggle -d '{"id":"ponytail","enabled":false,"variant":"lite"}' | chk "plugin disable" '"enabled":false'
+curl -sN -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-1","stream":true,"messages":[{"role":"user","content":"hi"}]}' > $OUT/poff.txt; grep -q 'plugin name' $OUT/poff.txt && { echo "FAIL plugin still injected after disable"; fail=$((fail+1)); } || { echo "ok   plugin off -> no injection"; pass=$((pass+1)); }
+curl -s -b $J $B/api/plugins | grep -o '"id":"breaker","name":"Circuit Breaker"[^}]*"enabled":true' | chk "circuit breaker on by default" '"enabled":true'
+curl -sN -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-1","stream":true,"messages":[{"role":"user","content":"go"},{"role":"assistant","tool_calls":[{"id":"x","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","content":"same"},{"role":"assistant","tool_calls":[{"id":"x","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","content":"same"},{"role":"assistant","tool_calls":[{"id":"x","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","content":"same"}]}' > $OUT/lg0.txt; grep -q 'ROUTER NOTE' $OUT/lg0.txt && { echo "FAIL loop guard fired while off"; fail=$((fail+1)); } || { echo "ok   loop guard off -> untouched"; pass=$((pass+1)); }
+curl -s -b $J -H 'content-type: application/json' $B/api/plugins/toggle -d '{"id":"loopguard","enabled":true}' | chk "loop guard enable" '"id":"loopguard","name":"Loop Guard","repo":"https://github.com/Vanszs/VansRouter","blurb":"Detects repeating tool-call sequences and text-only planning loops in the message history and appends a correction to the last message.","variants":["on"],"enabled":true,"variant":"on"'
+curl -sN -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-1","stream":true,"messages":[{"role":"user","content":"go"},{"role":"assistant","tool_calls":[{"id":"x","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","content":"same"},{"role":"assistant","tool_calls":[{"id":"x","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","content":"same"},{"role":"assistant","tool_calls":[{"id":"x","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","content":"same"}]}' | grep -oF '[ROUTER NOTE: You have called the same tool with identical arguments multiple times' | chk "loop guard: repeated tool call -> note on last tool message" '[ROUTER NOTE: You have called the same tool with identical arguments multiple times'
+curl -sN -H 'Authorization: Bearer br-test123' -H 'content-type: application/json' $B/v1/messages -d '{"model":"mock-claude","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"go"},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"grep","input":{"q":"foo"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"nope"}]},{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"grep","input":{"q":"foo"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"nope"}]},{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"grep","input":{"q":"foo"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":"nope"}]}]}' > $OUT/lg2.txt; grep -q 'LOOPGUARD.*ROUTER NOTE' $OUT/mock.log && { echo "ok   loop guard fires for anthropic client too (upstream saw the note)"; pass=$((pass+1)); } || { echo "FAIL loop guard anthropic"; fail=$((fail+1)); }
+curl -s -b $J -H 'content-type: application/json' $B/api/plugins/toggle -d '{"id":"loopguard","enabled":false}' | chk "loop guard disable" '"id":"loopguard","name":"Loop Guard","repo":"https://github.com/Vanszs/VansRouter","blurb":"Detects repeating tool-call sequences and text-only planning loops in the message history and appends a correction to the last message.","variants":["on"],"enabled":false,"variant":"on"'
+curl -s -b $J -H 'content-type: application/json' $B/api/plugins/toggle -d '{"id":"breaker","enabled":false}' | grep -o '"id":"breaker"[^}]*"enabled":false' | chk "circuit breaker off" '"enabled":false'
+curl -s -b $J -H 'content-type: application/json' $B/api/plugins/toggle -d '{"id":"breaker","enabled":true}' | grep -o '"id":"breaker"[^}]*"enabled":true' | chk "circuit breaker back on" '"enabled":true'
 curl -s -b $J -H 'content-type: application/json' $B/api/providers -d '{"name":"Mock2","base_url":"http://127.0.0.1:9091","api_key":"sk-x","dialect":"openai","models":["mock-2"]}' > $OUT/p2.json
 chk "provider create" '"ok":true,"id":"prov-' < $OUT/p2.json
 P2=$(sed 's/.*"id":"\([^"]*\)".*/\1/' $OUT/p2.json)
@@ -91,5 +112,4 @@ curl -s -b $J $B/api/usage?page=2 | chk "usage ?page=2 parsed" '"page":2'
 curl -s -b $J $B/api/usage?page=abc | chk "usage bad page -> 1" '"page":1'
 curl -s -b $J -c $J -X POST $B/api/logout | chk "logout" '"ok":true'
 curl -s -b $J $B/api/providers | chk "after logout -> 401" '"error":"unauthenticated"'
-kill $MOCK 2>/dev/null; pkill -f "^\./bloodrouter$" 2>/dev/null
 echo "passed=$pass failed=$fail"; [[ $fail -eq 0 ]]

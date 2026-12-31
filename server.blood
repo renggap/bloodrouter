@@ -170,6 +170,8 @@ const R_UPDATE_APPLY: u32 = 34u32
 const R_PROVIDER_TOGGLE: u32 = 35u32
 const R_PROVIDER_REORDER: u32 = 36u32
 const R_PROVIDER_TEST: u32 = 37u32
+const R_PLUGINS: u32 = 38u32
+const R_PLUGIN_TOGGLE: u32 = 39u32
 const R_INDEX: u32 = 40u32
 const R_LOGO: u32 = 41u32
 
@@ -182,6 +184,8 @@ pub layer Api: http.Exchange needs {
         b.add(.Post, "/api/providers/toggle", R_PROVIDER_TOGGLE)?
         b.add(.Post, "/api/providers/reorder", R_PROVIDER_REORDER)?
         b.add(.Post, "/api/providers/test", R_PROVIDER_TEST)?
+        b.add(.Get, "/api/plugins", R_PLUGINS)?
+        b.add(.Post, "/api/plugins/toggle", R_PLUGIN_TOGGLE)?
         b.add(.Get, "/api/ready", R_READY)?
         b.add(.Post, "/api/setup", R_SETUP)?
         b.add(.Post, "/api/login", R_LOGIN)?
@@ -238,7 +242,7 @@ pub layer Api: http.Exchange needs {
             }
             return .Reply(if ok { http.Response.json(200u16, OkResp { ok: true }) } else { json_err(401u16, "unauthenticated") })
         }
-        if rid == R_API_USAGE || rid == R_PROVIDER_TOGGLE || rid == R_PROVIDER_REORDER || rid == R_PROVIDER_TEST || (rid >= R_API_GET && rid < R_API_DELETE + 3u32) {
+        if rid == R_API_USAGE || rid == R_PROVIDER_TOGGLE || rid == R_PROVIDER_REORDER || rid == R_PROVIDER_TEST || rid == R_PLUGINS || rid == R_PLUGIN_TOGGLE || (rid >= R_API_GET && rid < R_API_DELETE + 3u32) {
             let ok = try { session_ok(req)? } catch {
                 _ => false,
             }

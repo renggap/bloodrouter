@@ -19,6 +19,30 @@ pub fn jput(move o: std.json.Value, k: str, move v: std.json.Value) -> std.json.
     }
 }
 
+// Replace an existing key's value, or append it (jput always appends, which would send a
+// duplicate key upstream and leave jget returning the old one).
+pub fn jset(move o: std.json.Value, k: str, move v: std.json.Value) -> std.json.Value {
+    match move o {
+        .Object { keys, values } => {
+            let ks = keys
+            let vs = values
+            let out = std.buf.new<std.json.Value>()
+            let done = false
+            for i in 0..vs.len() {
+                let hit = !done && ks[i] == k
+                out.push(if hit { v.clone() } else { vs[i].clone() })
+                if hit { done = true }
+            }
+            if !done {
+                ks.push(k.clone())
+                out.push(move v)
+            }
+            .Object { keys: ks, values: out }
+        }
+        other => other,
+    }
+}
+
 pub fn jpush(move a: std.json.Value, move v: std.json.Value) -> std.json.Value {
     match move a {
         .List { items } => {
@@ -90,4 +114,9 @@ test "json helpers" {
     assert jstr_of(jget(jget(p, "o"), "k")) == "v"
     assert jget(p, "zzz").is_null()
     assert jstr_of(jget(p, "n")) == ""
+    let r = jset(jset(p, "s", jstr("new")), "new", jint(7i64))
+    assert jstr_of(jget(r, "s")) == "new"
+    assert jint_of(jget(r, "new")) == 7i64
+    assert jencode(r).contains("\"s\":\"new\"")
+    assert !jencode(r).contains("\"hi\"")
 }

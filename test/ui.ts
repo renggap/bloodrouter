@@ -28,7 +28,7 @@ try {
   console.log("logged in:", logoutVisible);
   let pass = 0, fail = 0;
   const chk = (name: string, ok: boolean, got = "") => { console.log((ok ? "ok   " : "FAIL ") + name + (ok ? "" : ": " + got.slice(0, 300))); ok ? pass++ : fail++; };
-  for (const page of ["home", "providers", "keys", "combos", "usage"]) {
+  for (const page of ["home", "providers", "keys", "combos", "plugins", "usage"]) {
     await evaljs(`location.hash='#/${page}'`); await sleep(600);
     const text = await evaljs("document.querySelector('#main').innerText");
     const rows = await evaljs("document.querySelectorAll('#main table tr').length");
@@ -100,7 +100,7 @@ try {
   // usage: month + day tables, stat cards, pager, hash routing #/usage/N
   await evaljs(`location.hash='#/usage'`); await sleep(600);
   const usageH2 = await evaljs("[...document.querySelectorAll('#main h2')].map(h=>h.textContent).join('|')");
-  chk("usage has month + day + recent tables", usageH2 === "Usage|By month|By day|Recent requests", usageH2);
+  chk("usage has chart + recent tables", usageH2 === "Usage|Recent requests", usageH2);
   const usageText = await evaljs("document.querySelector('#main').innerText");
   chk("usage shows this month row", (usageText as string).includes(new Date().toISOString().slice(0, 7)), usageText);
   const total = +((await evaljs("fetch('/api/usage').then(r=>r.json()).then(u=>u.total)")) as number);  // from API: pager text only exists when total>25

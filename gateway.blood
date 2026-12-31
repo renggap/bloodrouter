@@ -83,6 +83,10 @@ pub layer Breaker.Live(move st: std.sync.Mutex<std.Map<str, Brk>>): Breaker need
 // A combo (by name) is an ordered fallback list of {providerId, model}; otherwise match provider `models`.
 // Returns (provider, upstream model, combo name or ""). Skips inactive providers and open breakers.
 fn pick_provider(model: str) -> Option<(ProviderRow, str, str)> needs { sql.Db, Breaker } fails { sql.Error } {
+    // Circuit Breaker plugin (dashboard switch, default on): off = every active provider is eligible.
+    let cb = try { plugin_on("breaker")? } catch {
+        _ => true,
+    }
     match combo_get_by_name(model)? {
         .Some(c) => {
             let cname = c.name.clone()
@@ -90,14 +94,14 @@ fn pick_provider(model: str) -> Option<(ProviderRow, str, str)> needs { sql.Db, 
                 let p = provider_get(e.provider_id.clone())?
                 if p is .None { continue }
                 let p = if p is .Some(v) { v } else { continue }
-                if p.is_active != 1i64 || !Breaker.allows(p.id) { continue }
+                if p.is_active != 1i64 || (cb && !Breaker.allows(p.id)) { continue }
                 return .Some((p, e.model.clone(), cname.clone()))
             }
             .None
         },
         .None => {
             for p in providers_list("llm")? {
-                if p.is_active != 1i64 || !Breaker.allows(p.id) { continue }
+                if p.is_active != 1i64 || (cb && !Breaker.allows(p.id)) { continue }
                 if model == "" { return .Some((p.clone(), "", "")) }
                 if models_of(p).contains(model) { return .Some((p.clone(), model.clone(), "")) }
             }
@@ -224,6 +228,11 @@ pub fn gateway(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs 
     if jparse(body).is_null() { return .Reply(json_err(400u16, "invalid JSON body")) }
     let model = body_model(body)
     let client_dialect = if rid == R_V1_MESSAGES { "anthropic" } else { "openai" }
+    // Plugins (dashboard toggles) are applied once, here, so pass-through, translation and combo
+    // retries all see the same body: skill text into the system prompt, then Loop Guard.
+    let body: [u8] = try { std.bytes.of_str(jencode(plugins_apply(jparse(body), client_dialect)?)).view_of() } catch {
+        _ => body,
+    }
     let p = try { pick_provider(model)? } catch {
         _ => return .Reply(json_err(503u16, "no provider available")),
     }

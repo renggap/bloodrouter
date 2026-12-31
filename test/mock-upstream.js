@@ -15,6 +15,14 @@ Bun.serve({
     const auth = req.headers.get("authorization") ?? "";
     const body = await req.json().catch(() => ({}));
     const model = body.model ?? "?";
+    // first system message text (first 200 chars) so tests can verify plugin injection
+    const sysMsg = (body.messages ?? []).find((m) => m.role === "system");
+    const sys = typeof sysMsg?.content === "string" ? sysMsg.content.slice(0, 200) : "";
+    // last non-assistant message text (first 200 chars) so tests can verify Loop Guard notes
+    const lastMsg = [...(body.messages ?? [])].reverse().find((m) => m.role !== "assistant");
+    const flat = (c) => typeof c === "string" ? c : Array.isArray(c) ? c.map((b) => b?.text ?? b?.content ?? "").join("|") : "";
+    const last = flat(lastMsg?.content).slice(0, 200);
+    if (last.includes("ROUTER NOTE")) console.log("LOOPGUARD", JSON.stringify({ role: lastMsg?.role, last }));
     if (model === "mock-fail") return Response.json({ error: { message: "mock exploded" } }, { status: 500 });
     if (!body.stream) {
       return Response.json({
@@ -28,7 +36,7 @@ Bun.serve({
     const chunk = (delta, finish, usage) => `data: ${JSON.stringify({ id: "chatcmpl-mock", object: "chat.completion.chunk", model, choices: [{ index: 0, delta, finish_reason: finish ?? null }], ...(usage ? { usage } : {}) })}\n\n`;
     const stream = new ReadableStream({
       async start(c) {
-        c.enqueue(enc.encode(`data: {"auth":"${auth}"}\n\n`));
+        c.enqueue(enc.encode(`data: ${JSON.stringify({ auth, sys, last })}\n\n`));
         c.enqueue(enc.encode(chunk({ role: "assistant", content: "hello " })));
         await Bun.sleep(200);
         c.enqueue(enc.encode(chunk({ content: "from " })));
@@ -60,7 +68,7 @@ function anthropic(req, u) {
     const ev = (o) => `event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`;
     const stream = new ReadableStream({
       async start(c) {
-        c.enqueue(enc.encode(ev({ type: "message_start", message: { id: "msg_mock", type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 0 } } })));
+        c.enqueue(enc.encode(ev({ type: "message_start", message: { id: "msg_mock", type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, sys: String(body.system ?? "").slice(0, 200), usage: { input_tokens: 5, output_tokens: 0 } } })));
         c.enqueue(enc.encode(ev({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })));
         c.enqueue(enc.encode(ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: `claude says ${apiKey} ` } })));
         await Bun.sleep(100);

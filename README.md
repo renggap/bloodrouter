@@ -17,7 +17,8 @@ AI gateway for **custom providers only**: any OpenAI- or Anthropic-compatible en
   Upstream error bodies (status >= 400) pass through verbatim.
 - Combos: a named ordered fallback list `{providerId, model}`; circuit breaker opens a provider for 60s after 3 consecutive 5xx/transport failures.
 - API keys (`br-<hex>`) for clients, optional ACL `{"providers":[id],"combos":[name],"kinds":["llm"]}` (empty = allow all); usage logged with prompt/completion tokens.
-- Dashboard at `/`: Home (base URL, endpoints, ready-to-copy curl + OpenAI/Anthropic SDK snippets with your first key), providers (add/edit/delete with a **Test provider** probe), keys, combos, usage (KPIs + per-day and per-month charts, last 1000 requests paged). Setup sets the password on first visit; dark/light theme toggle.
+- Dashboard at `/`: Home (base URL, endpoints, ready-to-copy curl + OpenAI/Anthropic SDK snippets with your first key), providers (add/edit/delete with a **Test provider** probe), keys, combos, plugins, usage (KPIs + per-day and per-month charts, last 1000 requests paged). Setup sets the password on first visit; dark/light theme toggle.
+- Plugins (dashboard toggles, `GET/POST /api/plugins`): agent skills (Ponytail, Caveman, RTK) prepended to the `system` prompt of every proxied request, in both dialects, with a variant selector. Loop Guard (on/off) appends a `[ROUTER NOTE]` correction to the last message when the history repeats a tool call or text loop. Circuit Breaker is a switch too (default on, same behaviour as before).
 
 ## Install
 
@@ -86,12 +87,11 @@ Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`
 
 ```
 blood check
-blood test         # 19 unit (auth, json, stream, translate, xlate)
-bash test/smoke.sh # e2e: bun mock upstream + curl, 61 checks, exit 1 on any failure
-bash test/smoke.sh; (./bloodrouter &); sleep 1; bun test/ui.ts   # dashboard via headless chrome CDP (after smoke seeded the db)
+blood test         # 33 unit (auth, json, stream, translate, xlate, plugins)
+bash test/e2e.sh   # everything: smoke (77 curl checks) then dashboard ui.ts / ui6.ts / ui-plugins.ts via headless chrome CDP
 ```
 
-Smoke needs `bun` and `curl`, writes logs to `$OUT` (default `${TMPDIR:-/tmp}/bloodrouter-test`), wipes `data/bloodrouter.db` and needs port 20130 free (`systemctl stop bloodrouter` first).
+Smoke needs `bun`, `curl` and `google-chrome`. Everything runs on an isolated instance: port `20995`, db in `$OUT` (default `${TMPDIR:-/tmp}/bloodrouter-test`) via `BLOODROUTER_DB`/`PORT`. It never touches `data/bloodrouter.db` or the systemd service on `:20130`. (Before 0.1.4 the smoke script wiped `data/` and killed `./bloodrouter` by name; running it on the live box deleted the production db.)
 
 ## Layout
 

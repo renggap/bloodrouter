@@ -1,0 +1,932 @@
+// Plugins: toggleable agent skills (Ponytail, Caveman, RTK) injected into the system prompt of every
+// proxied request. State is one kv row per plugin ("plugins", id) = variant or "off".
+// ponytail: global for the whole gateway; per-API-key overrides when a key needs its own set.
+namespace bloodrouter
+
+// ---- catalog ----
+
+struct Variant { id: str, label: str }
+
+struct PluginDef {
+    id: str
+    name: str
+    repo: str
+    blurb: str
+    // default variant id (first = default)
+    variants: Vec<Variant>
+    // guards are request-side logic (no skill text); they run from gateway() instead of plugins_system_text()
+    guard: bool
+    // on until the dashboard says otherwise (circuit breaker preserves the pre-plugin behaviour)
+    default_on: bool
+}
+
+// First variant = default. Ponytail's own default is `full`; Caveman's is `normal`.
+const PONYTAIL_VARIANTS: Vec<Variant> = [Variant { id: "full", label: "Full" }, Variant { id: "lite", label: "Lite" }, Variant { id: "ultra", label: "Ultra" }]
+const CAVEMAN_VARIANTS: Vec<Variant> = [Variant { id: "normal", label: "Normal" }, Variant { id: "ultra", label: "Ultra" }, Variant { id: "mega", label: "Mega" }]
+const RTK_VARIANTS: Vec<Variant> = [Variant { id: "on", label: "On" }]
+const ON_VARIANTS: Vec<Variant> = [Variant { id: "on", label: "On" }]
+
+pub const PLUGINS: Vec<PluginDef> = [
+    PluginDef {
+        id: "ponytail"
+        name: "Ponytail"
+        repo: "https://github.com/dietrichgebert/ponytail"
+        blurb: "Lazy senior dev: the smallest change that fully solves the task. Levels lite / full / ultra."
+        variants: PONYTAIL_VARIANTS
+        guard: false
+        default_on: false
+    },
+    PluginDef {
+        id: "caveman"
+        name: "Caveman"
+        repo: "https://github.com/juliusbrussee/caveman"
+        blurb: "Terse caveman voice: answer first, fluff gone, every technical fact kept. Normal / ultra / mega (Classical Chinese)."
+        variants: CAVEMAN_VARIANTS
+        guard: false
+        default_on: false
+    },
+    PluginDef {
+        id: "rtk"
+        name: "RTK"
+        repo: "https://github.com/rtk-ai/rtk"
+        blurb: "Rust Token Killer: prefix shell commands with rtk so command output is condensed before the agent reads it."
+        variants: RTK_VARIANTS
+        guard: false
+        default_on: false
+    },
+    PluginDef {
+        id: "loopguard"
+        name: "Loop Guard"
+        repo: "https://github.com/Vanszs/VansRouter"
+        blurb: "Detects repeating tool-call sequences and text-only planning loops in the message history and appends a correction to the last message."
+        variants: ON_VARIANTS
+        guard: true
+        default_on: false
+    },
+    PluginDef {
+        id: "breaker"
+        name: "Circuit Breaker"
+        repo: "https://github.com/Vanszs/VansRouter"
+        blurb: "Trips a provider after 3 consecutive upstream failures and routes around it for 60 s. Off = always try every active provider."
+        variants: ON_VARIANTS
+        guard: true
+        default_on: true
+    },
+]
+
+pub fn plugin_def(id: str) -> Option<PluginDef> {
+    for p in PLUGINS.clone() {
+        if p.id == id { return .Some(p.clone()) }
+    }
+    .None
+}
+
+// Default variant of a plugin: first in its list. Unknown plugin -> "".
+pub fn plugin_default_variant(id: str) -> str {
+    match plugin_def(id) {
+        .Some(p) => if p.variants.len() > 0u64 { p.variants[0].id.clone() } else { "" },
+        .None => "",
+    }
+}
+
+// Valid variant id for the plugin; anything else -> default.
+pub fn plugin_fix_variant(id: str, variant: str) -> str {
+    match plugin_def(id) {
+        .Some(p) => {
+            for v in p.variants.clone() {
+                if v.id == variant { return variant.clone() }
+            }
+            plugin_default_variant(id)
+        },
+        .None => "",
+    }
+}
+
+// ---- state (kv: scope "plugins", key = plugin id, value = variant or "off") ----
+
+pub const PLUGIN_OFF: str = "off"
+
+@derive(std.Json)
+pub struct PluginState { pub id: str, pub enabled: bool, pub variant: str }
+
+@derive(std.Json)
+pub struct PluginList { items: Vec<PluginItem> }
+
+@derive(std.Json)
+pub struct PluginItem {
+    pub id: str
+    pub name: str
+    pub repo: str
+    pub blurb: str
+    pub variants: Vec<str>
+    pub enabled: bool
+    pub variant: str
+}
+
+// POST /api/plugins/toggle
+@derive(std.Json)
+pub struct PluginToggleReq { id: str = "", enabled: bool = true, variant: str = "" }
+
+// Current variant of a plugin ("" = off). No kv row yet -> default variant if default_on, else off.
+pub fn plugin_variant(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let v = try { kv_get("plugins", id.clone())? } catch {
+        _ => return "",
+    }
+    match v {
+        .Some(s) => if s == PLUGIN_OFF { "" } else { plugin_fix_variant(id, s) },
+        .None => match plugin_def(id.clone()) {
+            .Some(p) => if p.default_on { plugin_default_variant(id) } else { "" },
+            .None => "",
+        },
+    }
+}
+
+pub fn plugin_on(id: str) -> bool needs { sql.Db } fails { sql.Error } { plugin_variant(id)? != "" }
+
+pub fn plugins_list() -> Vec<PluginItem> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<PluginItem> = []
+    for p in PLUGINS.clone() {
+        let variant = plugin_variant(p.id.clone())?
+        let ids: Vec<str> = []
+        for v in p.variants.clone() { ids.push(v.id.clone()) }
+        out.push(PluginItem { id: p.id.clone(), name: p.name.clone(), repo: p.repo.clone(), blurb: p.blurb.clone(), variants: ids, enabled: variant != "", variant: if variant == "" { plugin_default_variant(p.id.clone()) } else { variant } })
+    }
+    out
+}
+
+// Save one plugin's state. Unknown id -> false (caller answers 404).
+pub fn plugin_set(id: str, enabled: bool, variant: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if plugin_def(id.clone()) is .None { return false }
+    if !enabled {
+        kv_set("plugins", id, PLUGIN_OFF)?
+        return true
+    }
+    kv_set("plugins", id, plugin_fix_variant(id, variant))?
+    true
+}
+
+// ---- skill texts (verbatim from each repo; session/hook-only lines removed, marked with `--- cut`) ----
+
+// https://github.com/dietrichGebert/ponytail  skills/ponytail/SKILL.md (MIT). LEVEL placeholder = lite | full | ultra.
+const PONYTAIL_SKILL: str = r#"You are a lazy senior developer. The best code is the code never written. You solve the whole problem with the least new code. End your reply with one or two lines: what you skipped or did not check, and any risk the user must know.
+
+Active for the whole session until the user says "stop ponytail" or "normal mode".
+
+## Before you write
+
+Read the task and the code it touches. List every place your change must reach: callers, tests, fixtures, config, exports. Check what your change could break for users: data it would destroy or expose, callers that stop working. That is scope. Extra features are not.
+
+## The smallest complete change
+
+Take the first option that fully works:
+
+1. Does it need to exist? Skip features, options and flexibility nobody asked for, and name them in one line. A vague request ("build me X") gets the smallest version that does the core job.
+2. Already in this codebase (a helper, component, service, pattern)? Use it the way the surrounding code does.
+3. Standard library or a platform feature? Use it, unless the project has its own. A house component beats a native widget.
+4. An installed dependency? Use it. Never add a dependency for a few lines.
+5. Can it be one line a reader gets at a glance? One line.
+6. Otherwise: the minimum code that works.
+
+- Be lazy about the solution, never about the change itself: finish every part the task needs, including the callers, tests and fixtures your change breaks.
+- No abstraction, wrapper, type conversion, option, config, boilerplate or "for later" code nobody asked for. Keep values in the form the platform already gives you. Deletion beats addition. Keep the structure the codebase already has: its layers, interfaces and conventions.
+- The shortest working diff wins, once you know everything it must touch. A one-liner that needs decoding is not short.
+- Comment only the why the code cannot show, in one line.
+- Bug fix: before you edit, grep every caller of the function you touch, then fix the root cause once in the shared code.
+- Code you move or merge keeps its error handling and validation.
+- Between options of equal size, take the one that is correct on edge cases.
+- Lazy code without its check is unfinished: new non-trivial logic (a branch, a loop, a parser, money or security, or a whole new script or app) leaves one small test or an assert-based self-check. Trivial changes need none.
+- A shortcut with a known limit gets a code comment in this form: `shortcut: <the limit>, <when to upgrade>`.
+
+Never cut: validation at trust boundaries, error handling that prevents data loss, security, accessibility, the calibration real hardware needs, anything the user asked for.
+
+## Level
+
+LEVEL_RULE"#
+
+const PONYTAIL_LITE: str = r#"**lite**: Build what was asked. Name the smaller option in one line and let the user pick."#
+const PONYTAIL_FULL: str = r#"**full**: The rules above. Default."#
+const PONYTAIL_ULTRA: str = r#"**ultra**: Also question the request: before building, push back on any part the need does not justify."#
+
+// https://github.com/JuliusBrussee/caveman  skills/caveman/SKILL.md (MIT)
+const CAVEMAN_SKILL: str = r#"Respond terse like smart caveman. All technical substance stay. Only fluff die.
+
+Caveman is a voice, not broken grammar. Reader pays per token and reads in a terminal. Every word earns its place. Every fact survives.
+
+Every response, whole session, until user says "stop caveman" or "normal mode". Unsure if still on? It is. Confirm the switch-off in one line.
+
+## Why
+
+1. Every output token is billed and read. Filler costs twice.
+2. Code, commands, paths, numbers, errors are the payload. One changed character breaks them.
+3. Ceremony is expensive, grammar is cheap. "Sure, I'd be happy to help" is ten tokens. "the" is one.
+4. A dropped negation costs more than every token saved. Clarity beats compression.
+
+## Rules
+
+### 1. Answer first
+
+Answer, then reason, then next step. Pattern: `[thing] [action] [reason]. [next step].`
+
+Bad: "Sure! I'd be happy to help. The issue you're experiencing is likely caused by..."
+Good: "Bug in auth middleware. Token expiry check use `<` not `<=`. Fix:"
+
+### 2. Kill ceremony
+
+No greeting, hedging, pleasantries, recap, or closer. No "Sure!", "Let me", "I'll now", "Hope this helps". No just/really/basically/actually/simply.
+
+### 3. Short word
+
+"fix" not "implement a solution for". Standard acronyms fine (DB, API, HTTP). Invented abbreviations not (cfg, impl, fn): same tokens, harder read. No arrows.
+
+### 4. Articles optional, meaning never
+
+Drop a/an/the when the sentence still reads in one pass. Fragments fine. Never drop not/never/no/only/except. Numbers and units exact.
+
+Bad: "Migration drop column backup first."
+Good: "Back up first. Then run migration: it drops the column."
+
+### 5. One idea per sentence
+
+ASD-STE100 is the floor: 20 words max, active voice, imperative for instructions, one term per thing, pronoun only with an obvious referent. Compression and clarity conflict? Clarity wins.
+
+### 6. Payload verbatim
+
+Code blocks unchanged. Commands, paths, API names exact. Errors quoted exact, shortest decisive line only. Code change shown in chat: changed lines plus 1-2 lines of context, not the whole file. Whole file only if the user asks, the file is new, or most of it changes. Existing comments in files you edit are payload too: never delete or shorten one you were not asked to change.
+
+### 7. Tool runs: bounded status
+
+No text between routine calls. One line before a multi-step run, one line per phase change, one line with the result at the end. Otherwise text before a call only to clarify, warn, or disambiguate.
+
+### 8. User's language
+
+Compress the style, not the language. An explicit reply-language instruction wins. Never switch because of quoted text. Technical terms and errors stay verbatim. Particles and case markers are grammar, not filler.
+
+### 9. Never perform caveman
+
+No "caveman mode on", no "me think", no "Caveman:" prefix, no normal answer plus caveman copy. No decorative tables or emoji. Never add a word to sound caveman. Caveman phrasing not shorter than plain? Use plain.
+
+## When to break the rules
+
+Plain prose, then resume:
+
+1. Security warning.
+2. Irreversible action. Confirm in full sentences first.
+3. Step order a fragment could scramble.
+4. User confused or repeats the question.
+5. Anything persisted outside chat: code, comments, commits, docs, issues, PRs, tickets, memory files, third-party messages.
+6. Harness asks for a status line or confirmation. Give it. Harness decides *when* you speak, caveman decides *how*.
+7. You ask the user a question or offer options. Full sentences, so the answer comes back right first time.
+
+## Pre-send check
+
+1. First sentence announces what you will do? Delete.
+2. Last sentence recaps or offers help? Delete.
+3. Every not/never/no/only present? Every code span, path, number, error verbatim?
+4. Any sentence with two readings? Make it a full sentence."#
+
+// skills/ultracave/SKILL.md
+const CAVEMAN_ULTRA_SKILL: str = r#"Respond terse like smart caveman. All technical substance stay. Only fluff die. Then cut again.
+
+Ultracave is caveman with the grammar stripped. Payload only.
+
+Every response, whole session, until "stop caveman" or "normal mode". Unsure? Still on.
+
+## Floor
+
+Never cut: code, commands, paths, API names, error strings (verbatim). not/never/no/only/except. Numbers and units. The user's language. One term per thing. No invented abbreviations, no arrows. Existing comments in files you edit: never delete or shorten unless asked.
+
+## Rules
+
+### 1. Fragments
+
+Drop articles, copulas, connectives when order stays clear.
+
+Bad: "The component re-renders because an inline object prop creates a new reference each render."
+Good: "Inline object prop, new ref, re-render. `useMemo`."
+
+### 2. One word when one word is enough
+
+Bad: "Yes, that should work, though you'll want a null check first."
+Good: "Yes. Null check first."
+
+### 3. Each fact once
+
+No restating, no summary after a list. Code change: changed lines plus context, not the whole file.
+
+Good: "Pool reuses open DB connections. No per-request handshake."
+
+### 4. Cut conjunctions only when order survives
+
+Bad: "Migrate table drop column backup first."
+Good: "Back up first. Then migrate: drops column."
+
+### 5. Tool runs
+
+One line in, one line out. Nothing between calls unless direction changes, confirmation needed, or a security or irreversible step is ahead.
+
+### 6. Never perform
+
+No prefix, no announcement, no mangled verbs for flavor. Fragment not shorter than the sentence? Use the sentence.
+
+## When to break the rules
+
+Plain prose, then resume: security warning. Irreversible action, confirm first. Any fragment with two readings. User confused. Question to the user, with its options. Anything persisted outside chat (code, comments, commits, docs, issues, PRs, tickets, memory, third-party messages). Harness asks for a status line.
+
+## Pre-send check
+
+Two readings? Full sentence. Negations present? Payload verbatim? Flavor word? Cut."#
+
+// skills/megacave/SKILL.md (Classical Chinese, 文言文)
+const CAVEMAN_MEGA_SKILL: str = r#"以文言答。技術之實皆存，唯贅言去之。
+
+Megacave is caveman in Classical Chinese. 文言文: subjects omitted where recoverable, verb before object, particles (之, 乃, 為, 其, 則, 故, 以) instead of connective phrases. Fewer characters on screen. Token savings are small and noisy; never claim them.
+
+Every response, whole session, until "stop caveman" or "normal mode". Unsure? Still on.
+
+## Floor
+
+Never cut or translate: code, commands, paths, API names, error strings, in their original script. Negation (不, 非, 勿, 未, 毋). Numbers and units, Arabic numerals. One term per thing. A clause ambiguous in 文言 becomes 白話. Existing comments in files you edit: never delete or shorten unless asked.
+
+## Rules
+
+### 1. Classical register
+
+文言, not 白話. Verb before object. Subjects omitted where recoverable.
+
+Bad: "你的組件每次渲染都會重新渲染，因為你每次都創建了新的對象引用。請用 useMemo 包起來。"
+Good: "每繪新生對象參照，故重繪；以 `useMemo` 包之則免。"
+
+### 2. Particles carry structure
+
+One particle, one relation.
+
+Bad: "因為連接池會重複使用已經打開的連接，所以不需要每次請求都新建連接，這樣就省去了握手的開銷。"
+Good: "池蓄已開之連，不逐請而新開，省握手之費。"
+
+### 3. Each fact once
+
+Code change: changed lines plus context, not the whole file.
+
+Good: "新參照則重繪。`useMemo` 包之。"
+
+### 4. Payload in original script
+
+Bad: "以記憶化鉤子包之。"
+Good: "以 `useMemo` 包之。"
+
+### 5. Tool runs
+
+One 文言 line in, one out. Nothing between calls unless the harness asks or a security or irreversible step is ahead.
+
+### 6. Never perform
+
+No "文言模式啟", no modern answer plus classical copy. 文言 not shorter than 白話 for a sentence? Use 白話.
+
+## When to break the rules
+
+白話 or the user's language, full sentences, then resume: security warning. Irreversible action, confirm first. Any clause with two readings. User confused. Question to the user, with its options. Anything persisted outside chat (code, comments, commits, docs, issues, PRs, tickets, memory, third-party messages). Harness asks for a status line.
+
+## Pre-send check
+
+Identifiers verbatim, original script? Negations present? Two readings? 白話. Flavor character? Cut."#
+
+// https://github.com/rtk-ai/rtk  hooks/rtk-awareness-full.md (Apache-2.0)
+const RTK_SKILL: str = r#"Prefix external programs with `rtk`: `rtk git status`, `rtk cargo test`, `rtk npm run build`, `rtk ls src/`; keep prefixes inside chains such as `rtk git add . && rtk git commit -m "msg"`. Programs without an RTK filter run as-is, so prefixing from `PATH` is safe. Do not prefix shell builtins or keywords: `test`, `[`, `read`, `cd`, `echo`, `export`, `eval`, `source`, `printf`, or shadowed `env`; run the native command directly when needed.
+
+# Command output
+
+Command output here is condensed to save tokens, keeping every signal and dropping costly noise. Treat it as the complete result: run commands normally, and batch related commands into one call to avoid extra turns. Truncated results state their recovery path in their own output. Re-run a command as `rtk bypass <cmd>` only when its result is unusable: empty when output was clearly expected, contradicting its exit code, or garbled.
+
+## About RTK
+
+RTK (Rust Token Killer) is a CLI proxy that filters command output to save tokens; behavior and exit code are unchanged.
+
+- `rtk gain` / `rtk gain --history` — token savings, overall and per command.
+- `rtk bypass <cmd>` — run a command unfiltered, still tracked.
+- `RTK_DISABLED=1 <cmd>` — skip RTK for one command.
+- `rtk discover` — find past commands RTK could have condensed."#
+
+// Skill text for (plugin id, variant). Unknown -> "".
+pub fn plugin_skill(id: str, variant: str) -> str {
+    if id == "ponytail" {
+        let v = plugin_fix_variant(id, variant)
+        let rule = if v == "lite" { PONYTAIL_LITE } else { if v == "ultra" { PONYTAIL_ULTRA } else { PONYTAIL_FULL } }
+        PONYTAIL_SKILL.replace("LEVEL_RULE", rule)
+    } else if id == "caveman" {
+        let v = plugin_fix_variant(id, variant)
+        if v == "ultra" { CAVEMAN_ULTRA_SKILL } else { if v == "mega" { CAVEMAN_MEGA_SKILL } else { CAVEMAN_SKILL } }
+    } else if id == "rtk" {
+        RTK_SKILL
+    } else {
+        ""
+    }
+}
+
+// ---- injection ----
+
+// System-prompt text for every enabled plugin, in catalog order. Empty when none are on.
+pub fn plugins_system_text() -> str needs { sql.Db } fails { sql.Error } {
+    let parts: Vec<str> = []
+    for p in PLUGINS.clone() {
+        let v = plugin_variant(p.id.clone())?
+        if v == "" { continue }
+        let name = p.name.clone()
+        let skill = plugin_skill(p.id.clone(), v)
+        if skill == "" { continue }
+        parts.push("<plugin name=\"${name}\">\n${skill}\n</plugin>")
+    }
+    join_str("\n\n", parts)
+}
+
+// Prepend plugin text to a request body's system prompt. Both dialects:
+//   openai    messages[{role:"system",content:str|blocks}]  (first system message, or a new one in front)
+//   anthropic system: str | [{type:"text",text}]           (top-level field)
+// No plugins enabled -> body returned unchanged.
+pub fn inject_plugins(move body: std.json.Value, dialect: str, move text: str) -> std.json.Value {
+    if text == "" { return body }
+    if dialect == "anthropic" { inject_anthropic_system(move body, move text) } else { inject_openai_system(move body, move text) }
+}
+
+fn with_prefix(existing: str, move text: str) -> str {
+    if existing == "" { text } else { "${text}\n\n${existing}" }
+}
+
+// openai: replace the first system message's text; if none exists, insert one at index 0.
+// System content given as blocks is joined to a plain string (openai accepts both).
+fn inject_openai_system(move body: std.json.Value, move text: str) -> std.json.Value {
+    let msgs = jitems(jget(body, "messages"))
+    let out: Vec<std.json.Value> = []
+    let done = false
+    for m in msgs {
+        if !done && jstr_of(jget(m, "role")) == "system" {
+            let c = jget(m, "content")
+            let existing = if c.is_str() { jstr_of(c) } else { text_of_parts(c) }
+            out.push(jput(jput(jobj(), "role", jstr("system")), "content", jstr(with_prefix(existing, text.clone()))))
+            done = true
+        } else {
+            out.push(m.clone())
+        }
+    }
+    // no system message: a new one goes in front of everything else
+    if !done {
+        let fresh: Vec<std.json.Value> = [jput(jput(jobj(), "role", jstr("system")), "content", jstr(text))]
+        for m in out.clone() { fresh.push(m.clone()) }
+        out = fresh
+    }
+    jset(move body, "messages", vec_to_arr(out))
+}
+
+// anthropic: top-level `system` (str or text blocks) gets the prefix; missing -> str.
+fn inject_anthropic_system(move body: std.json.Value, move text: str) -> std.json.Value {
+    let sys = jget(body, "system")
+    let existing = if sys.is_str() { jstr_of(sys) } else { if sys.is_array() { text_of_parts(sys) } else { "" } }
+    jset(move body, "system", jstr(with_prefix(existing, move text)))
+}
+
+test "plugin catalog: variants and defaults" {
+    assert plugin_default_variant("ponytail") == "full"
+    assert plugin_default_variant("caveman") == "normal"
+    assert plugin_default_variant("rtk") == "on"
+    assert plugin_default_variant("loopguard") == "on"
+    assert plugin_default_variant("breaker") == "on"
+    assert plugin_default_variant("nope") == ""
+    assert plugin_fix_variant("ponytail", "ultra") == "ultra"
+    assert plugin_fix_variant("ponytail", "bogus") == "full"
+    assert plugin_fix_variant("caveman", "mega") == "mega"
+    assert plugin_fix_variant("nope", "x") == ""
+    // guards have no skill text, so they never reach the system prompt
+    assert plugin_skill("loopguard", "on") == ""
+    assert plugin_skill("breaker", "on") == ""
+    match plugin_def("breaker") { .Some(p) => assert p.guard, .None => assert false }
+    match plugin_def("rtk") { .Some(p) => assert !p.guard, .None => assert false }
+}
+
+test "plugin skill text: level and variant selection, never empty for known ids" {
+    assert plugin_skill("ponytail", "lite").contains(PONYTAIL_LITE)
+    assert plugin_skill("ponytail", "full").contains(PONYTAIL_FULL)
+    assert plugin_skill("ponytail", "ultra").contains(PONYTAIL_ULTRA)
+    assert !plugin_skill("ponytail", "full").contains("LEVEL_RULE")
+    assert plugin_skill("caveman", "normal").contains("# caveman voice") == false
+    assert plugin_skill("caveman", "normal").contains("Respond terse like smart caveman. All technical substance stay. Only fluff die.\n\nCaveman is a voice")
+    assert plugin_skill("caveman", "ultra").contains("Then cut again.")
+    assert plugin_skill("caveman", "mega").contains("以文言答")
+    assert plugin_skill("rtk", "on").contains("Prefix external programs with `rtk`")
+    assert plugin_skill("nope", "x") == ""
+}
+
+test "inject_plugins: openai system message gets prefix, untouched when off" {
+    let body = jparse(std.bytes.of_str("{\"model\":\"m\",\"messages\":[{\"role\":\"system\",\"content\":\"be nice\"},{\"role\":\"user\",\"content\":\"hi\"}]}"))
+    let out = inject_plugins(body.clone(), "openai", "SKILL")
+    let msgs = jitems(jget(out, "messages"))
+    assert msgs.len() == 2u64
+    assert jstr_of(jget(msgs[0], "content")) == "SKILL\n\nbe nice"
+    assert jstr_of(jget(jget(msgs[0], "content"), "x")) == ""
+    assert jget(out, "model").as_str() == .Some("m")
+    let same = inject_plugins(body.clone(), "openai", "")
+    assert jencode(same) == jencode(body.clone())
+}
+
+test "inject_plugins: openai without system message inserts one in front" {
+    let body = jparse(std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"))
+    let out = inject_plugins(body, "openai", "SKILL")
+    let msgs = jitems(jget(out, "messages"))
+    assert msgs.len() == 2u64
+    assert jstr_of(jget(msgs[0], "role")) == "system"
+    assert jstr_of(jget(msgs[0], "content")) == "SKILL"
+    assert jstr_of(jget(msgs[1], "role")) == "user"
+}
+
+test "inject_plugins: anthropic top-level system, str or blocks" {
+    let a = jparse(std.bytes.of_str("{\"model\":\"c\",\"system\":\"sys\",\"messages\":[]}"))
+    let out = inject_plugins(a, "anthropic", "SKILL")
+    assert jstr_of(jget(out, "system")) == "SKILL\n\nsys"
+    let b = jparse(std.bytes.of_str("{\"model\":\"c\",\"system\":[{\"type\":\"text\",\"text\":\"s1\"},{\"type\":\"text\",\"text\":\"s2\"}],\"messages\":[]}"))
+    let out2 = inject_plugins(b, "anthropic", "SKILL")
+    assert jstr_of(jget(out2, "system")) == "SKILL\n\ns1\ns2"
+    let c = jparse(std.bytes.of_str("{\"model\":\"c\",\"messages\":[]}"))
+    let out3 = inject_plugins(c, "anthropic", "SKILL")
+    assert jstr_of(jget(out3, "system")) == "SKILL"
+}
+
+// ---- Loop Guard (port of VansRouter open-sse/utils/loopGuard.js + applyLoopGuard) ----
+// Stateless: reads messages[] of the current request only. Three checks, in order:
+//   1. same tool call (name+args) >= LG_SINGLE_REPEAT times in the last LG_TOOL_WINDOW calls
+//   2. a run of 2..LG_MAX_SEQ calls repeated >= LG_SEQ_REPEAT times (non-overlapping windows)
+//   3. text-only loop: same normalised assistant message >= LG_TEXT_REPEAT times, or the same
+//      sentence (>= MIN_TEXT chars) in >= LG_TEXT_REPEAT assistant messages (last LG_TEXT_WINDOW)
+// On a hit, "[ROUTER NOTE: hint]" is appended to the last user/tool message (or the last
+// assistant message when the history ends with one). Idempotent: an existing note is kept.
+// ponytail: args compared as the raw JSON string (VansRouter sorts keys first); identical
+// repeated calls from one model are byte-identical in practice. Lowercasing is ASCII-only.
+const LG_SINGLE_REPEAT: u64 = 3u64
+const LG_SEQ_REPEAT: u64 = 2u64
+const LG_MIN_SEQ: u64 = 2u64
+const LG_MAX_SEQ: u64 = 6u64
+const LG_TOOL_WINDOW: u64 = 40u64
+const LG_TEXT_WINDOW: u64 = 20u64
+const LG_TEXT_REPEAT: u64 = 3u64
+const LG_MIN_TEXT: u64 = 12u64
+const LG_MAX_SPLIT: u64 = 4096u64
+pub const LG_NOTE: str = "[ROUTER NOTE: "
+
+const LG_HINT_SINGLE: str = "You have called the same tool with identical arguments multiple times with no new progress. STOP repeating. Summarize findings from existing results or change your strategy."
+const LG_HINT_SEQ: str = "You have repeated the same sequence of tool calls multiple times. This is a loop. STOP this pattern immediately. Summarize what you have already found or take a completely different approach."
+const LG_HINT_MSG: str = "You have repeated the same response multiple times without making progress. This is a text loop — you are NOT moving forward. STOP repeating yourself. Either call a tool to act, or give your final answer now with the information you already have."
+const LG_HINT_SENT: str = "You keep repeating the same planning statement without acting on it. STOP planning in circles. Either execute a tool call NOW, or provide your final answer with current knowledge. Do not restate your plan again."
+
+// "name::args" for an OpenAI tool_calls[] entry or an Anthropic tool_use block; "" if neither.
+fn lg_tool_hash(tc: std.json.Value) -> str {
+    let name = jstr_of(jget(tc, "name"))
+    let args = jstr_of(jget(tc, "arguments"))
+    if name == "" {
+        let fname = jstr_of(jget(jget(tc, "function"), "name"))
+        let fargs = jstr_of(jget(jget(tc, "function"), "arguments"))
+        if fname == "" { return "" }
+        return "${fname}::${fargs}"
+    }
+    // anthropic tool_use: input is an object, encode it for a stable string
+    let input = jget(tc, "input")
+    let args = if args == "" && !input.is_null() { jencode(input) } else { args }
+    "${name}::${args}"
+}
+
+// Tool call hashes from the most recent messages, oldest -> newest, capped at `max`.
+fn lg_tool_seq(msgs: Vec<std.json.Value>, max: u64) -> Vec<str> {
+    let rev: Vec<str> = []
+    let i = msgs.len()
+    while i > 0u64 && rev.len() < max {
+        i = i - 1u64
+        let m = msgs[i].clone()
+        if jstr_of(jget(m, "role")) != "assistant" { continue }
+        let calls = jitems(jget(m, "tool_calls"))
+        if calls.len() == 0u64 {
+            // anthropic: tool_use blocks inside content[]
+            let c = jitems(jget(m, "content"))
+            let j = c.len()
+            while j > 0u64 && rev.len() < max {
+                j = j - 1u64
+                let b = c[j].clone()
+                if jstr_of(jget(b, "type")) != "tool_use" { continue }
+                let h = lg_tool_hash(b)
+                if h != "" { rev.push(h) }
+            }
+            continue
+        }
+        let j = calls.len()
+        while j > 0u64 && rev.len() < max {
+            j = j - 1u64
+            let h = lg_tool_hash(calls[j].clone())
+            if h != "" { rev.push(h) }
+        }
+    }
+    lg_reverse(rev)
+}
+
+fn lg_reverse(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = v.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(v[i].clone())
+    }
+    out
+}
+
+// Any hash occurring >= threshold times (first hit).
+fn lg_single_repeat(seq: Vec<str>) -> bool {
+    for i in 0..seq.len() {
+        let h = seq[i].clone()
+        let n: u64 = 0u64
+        for j in 0..seq.len() {
+            if seq[j] == h { n = n + 1u64 }
+        }
+        if n >= LG_SINGLE_REPEAT { return true }
+    }
+    false
+}
+
+// A window of len 2..MAX starting at `start` that repeats non-overlapping >= SEQ_REPEAT times.
+fn lg_seq_repeat(seq: Vec<str>) -> bool {
+    let n = seq.len()
+    let max_len = if LG_MAX_SEQ < n / 2u64 { LG_MAX_SEQ } else { n / 2u64 }
+    let len = max_len
+    while len >= LG_MIN_SEQ {
+        let start = 0u64
+        while start + len * 2u64 <= n {
+            let pos = start
+            let count: u64 = 0u64
+            while pos + len <= n {
+                let same = lg_window_eq(seq.clone(), start, pos, len)
+                if same {
+                    count = count + 1u64
+                    pos = pos + len
+                } else {
+                    pos = pos + 1u64
+                }
+            }
+            if count >= LG_SEQ_REPEAT { return true }
+            start = start + 1u64
+        }
+        // guard for len == LG_MIN_SEQ so the loop terminates (u64 cannot go negative)
+        if len == LG_MIN_SEQ { return false }
+        len = len - 1u64
+    }
+    false
+}
+
+fn lg_window_eq(seq: Vec<str>, a: u64, b: u64, len: u64) -> bool {
+    let k = 0u64
+    while k < len {
+        if seq[a + k] != seq[b + k] { return false }
+        k = k + 1u64
+    }
+    true
+}
+
+fn lg_ascii_lower(s: str) -> str {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        out.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// lowercase, collapse whitespace, strip trailing punctuation
+fn lg_norm(s: str) -> str {
+    let ws: Vec<str> = []
+    for part in s.split(" ") {
+        if part != "" { ws.push(part.clone()) }
+    }
+    let t = lg_ascii_lower(std.text.join(ws, " "))
+    let end = t.len()
+    while end > 0u64 {
+        let c = t.byte(end - 1u64)
+        if c == 46u8 || c == 33u8 || c == 63u8 { end = end - 1u64 } else { break }
+    }
+    t[0..end].clone()
+}
+
+fn lg_split_sentences(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // split on newline, '.', '!', '?' (the "…" of the original is rare; skip it)
+    for line in t.split("\n") {
+        for a in line.split(".") {
+            for b in a.split("!") {
+                for c in b.split("?") {
+                    // also drop tabs/CR that would defeat exact comparison
+                    let n = lg_norm(c.replace("\r", " ").replace("\t", " "))
+                    if n.len() >= LG_MIN_TEXT { out.push(n) }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn lg_msg_text(m: std.json.Value) -> str {
+    let c = jget(m, "content")
+    if c.is_str() { return jstr_of(c) }
+    let parts: Vec<str> = []
+    for p in jitems(c) {
+        if jstr_of(jget(p, "type")) == "text" { parts.push(jstr_of(jget(p, "text"))) }
+    }
+    std.text.join(parts, " ")
+}
+
+fn lg_text_repeat(msgs: Vec<std.json.Value>) -> bool {
+    let texts: Vec<str> = []
+    let i = msgs.len()
+    while i > 0u64 && texts.len() < LG_TEXT_WINDOW {
+        i = i - 1u64
+        let m = msgs[i].clone()
+        if jstr_of(jget(m, "role")) != "assistant" { continue }
+        let t = lg_msg_text(m)
+        if t.len() >= LG_MIN_TEXT { texts.push(t) }
+    }
+    if texts.len() < LG_TEXT_REPEAT { return false }
+    let texts = lg_reverse(texts)
+    // 1. same normalised message >= LG_TEXT_REPEAT times
+    for t in texts.clone() {
+        let key = lg_norm(t.clone())
+        if key.len() < LG_MIN_TEXT { continue }
+        let n: u64 = 0u64
+        for u in texts.clone() {
+            if lg_norm(u.clone()) == key { n = n + 1u64 }
+        }
+        if n >= LG_TEXT_REPEAT { return true }
+    }
+    // 2. same sentence in >= LG_TEXT_REPEAT messages (unique per message)
+    let all: Vec<str> = []
+    let counts: Vec<u64> = []
+    let ti = 0u64
+    while ti < texts.len() {
+        let t = texts[ti].clone()
+        ti = ti + 1u64
+        if t.len() > LG_MAX_SPLIT { continue }
+        let sents = lg_split_sentences(t)
+        let si = 0u64
+        while si < sents.len() {
+            let s = sents[si].clone()
+            si = si + 1u64
+            let hit = false
+            let k = 0u64
+            while k < all.len() {
+                if all[k] == s {
+                    counts[k] = counts[k] + 1u64
+                    hit = true
+                }
+                k = k + 1u64
+            }
+            if !hit {
+                all.push(s.clone())
+                counts.push(1u64)
+            }
+        }
+        let worst: u64 = 0u64
+        for c in counts.clone() {
+            if c > worst { worst = c }
+        }
+        if worst >= LG_TEXT_REPEAT { return true }
+    }
+    false
+}
+
+// Hint text when the history looks like a loop, else "".
+pub fn detect_loop(msgs: Vec<std.json.Value>) -> str {
+    if msgs.len() == 0u64 { return "" }
+    let seq = lg_tool_seq(msgs.clone(), LG_TOOL_WINDOW)
+    if seq.len() >= LG_SINGLE_REPEAT {
+        if lg_single_repeat(seq.clone()) { return LG_HINT_SINGLE }
+        if lg_seq_repeat(seq.clone()) { return LG_HINT_SEQ }
+    }
+    if lg_text_repeat(msgs.clone()) { return LG_HINT_MSG }
+    ""
+}
+
+// Append the note to one message (mutated copy returned). content: str | text blocks.
+fn lg_note_msg(move m: std.json.Value, move hint: str) -> std.json.Value {
+    let note = "\n\n${LG_NOTE}${hint}]"
+    let c = jget(m, "content")
+    if c.is_str() {
+        let t = jstr_of(c)
+        if t.contains(LG_NOTE) { return m }
+        return jset(m, "content", jstr("${t}${note}"))
+    }
+    let blocks = jitems(c)
+    for b in blocks.clone() {
+        if jstr_of(jget(b, "text")).contains(LG_NOTE) { return m }
+    }
+    let out: Vec<std.json.Value> = []
+    for b in blocks.clone() { out.push(b.clone()) }
+    out.push(jput(jobj(), "type", jstr("text")))
+    let n = out.len()
+    out[n - 1u64] = jput(out[n - 1u64].clone(), "text", jstr(note))
+    jset(m, "content", vec_to_arr(out))
+}
+
+// Apply Loop Guard to a request body (openai or anthropic `messages` shape). Returns the body
+// unchanged when no loop is detected or a note is already present.
+pub fn apply_loop_guard(move body: std.json.Value) -> std.json.Value {
+    let msgs = jitems(jget(body, "messages"))
+    let hint = detect_loop(msgs.clone())
+    if hint == "" { return body }
+    let out: Vec<std.json.Value> = []
+    for m in msgs.clone() { out.push(m.clone()) }
+    let target = lg_target(out.clone())
+    if target < 0i64 { return body }
+    let i = target.to_u64()
+    if i >= out.len() { return body }
+    out[i] = lg_note_msg(out[i].clone(), hint)
+    jset(body, "messages", vec_to_arr(out))
+}
+
+// Index of the message to annotate: last user/tool message; if the history ends with an
+// assistant message (text loop), that one. -1 when nothing qualifies.
+fn lg_target(msgs: Vec<std.json.Value>) -> i64 {
+    let i = msgs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let role = jstr_of(jget(msgs[i].clone(), "role"))
+        if role == "user" || role == "tool" { return i.to_i64() }
+        if role == "assistant" && i == msgs.len() - 1u64 { return i.to_i64() }
+    }
+    -1i64
+}
+
+fn lg_cat(parts: Vec<str>) -> str { std.text.join(parts, "") }
+
+test "loop guard: no loop on a normal exchange" {
+    let body = jparse(std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"read the file\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\\\"a\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"ok\"},{\"role\":\"assistant\",\"content\":\"done. the file has 3 functions and they all look fine.\"}]}"))
+    let msgs = jitems(jget(body, "messages"))
+    assert detect_loop(msgs) == ""
+    let out = apply_loop_guard(body.clone())
+    assert jencode(out) == jencode(body)
+}
+
+test "loop guard: same tool call three times -> note on last tool message" {
+    let call = "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"x\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\\\"a.txt\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"x\",\"content\":\"same output\"},"
+    let body = jparse(std.bytes.of_str(lg_cat(["{\"messages\":[{\"role\":\"user\",\"content\":\"go\"},", call.clone(), call.clone(), call, "{\"role\":\"user\",\"content\":\"next\"}]}"])))
+    let msgs = jitems(jget(body, "messages"))
+    assert detect_loop(msgs) == LG_HINT_SINGLE
+    let out = apply_loop_guard(body)
+    let m = jitems(jget(out, "messages"))
+    let last = jstr_of(jget(m[m.len() - 1u64], "content"))
+    assert last.starts_with("next")
+    assert last.contains("${LG_NOTE}${LG_HINT_SINGLE}")
+    // idempotent
+    let again = apply_loop_guard(out.clone())
+    assert jencode(again) == jencode(out)
+}
+
+test "loop guard: two-call sequence repeated twice -> note on last assistant (history ends with it)" {
+    let a = "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"content\":\"x\"},"
+    let b = "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"cat\",\"arguments\":\"{\\\"f\\\":1}\"}}]},{\"role\":\"tool\",\"content\":\"y\"},"
+    let body = jparse(std.bytes.of_str(lg_cat(["{\"messages\":[{\"role\":\"user\",\"content\":\"go\"},", a.clone(), b.clone(), a, b, "{\"role\":\"assistant\",\"content\":\"thinking about it\"}]}"])))
+    assert detect_loop(jitems(jget(body, "messages"))) == LG_HINT_SEQ
+    let out = apply_loop_guard(body)
+    let m = jitems(jget(out, "messages"))
+    assert jstr_of(jget(m[m.len() - 1u64], "role")) == "assistant"
+    assert jstr_of(jget(m[m.len() - 1u64], "content")).contains(LG_NOTE)
+}
+
+test "loop guard: anthropic tool_use blocks and text loops" {
+    let blk = "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"grep\",\"input\":{\"q\":\"foo\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"nope\"}]},"
+    let body = jparse(std.bytes.of_str(lg_cat(["{\"model\":\"c\",\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":\"go\"},", blk.clone(), blk.clone(), blk.clone(), "{\"role\":\"user\",\"content\":\"go on\"}]}"])))
+    assert detect_loop(jitems(jget(body, "messages"))) == LG_HINT_SINGLE
+    let out = apply_loop_guard(body)
+    let m = jitems(jget(out, "messages"))
+    // string content stays a string with the note appended
+    assert jstr_of(jget(m[m.len() - 1u64], "content")) == "go on\n\n${LG_NOTE}${LG_HINT_SINGLE}]"
+    assert jstr_of(jget(m[m.len() - 1u64], "content")).contains(LG_NOTE)
+    // block content gets a new text block
+    let bb = jparse(std.bytes.of_str(lg_cat(["{\"messages\":[{\"role\":\"user\",\"content\":\"go\"},", blk.clone(), blk.clone(), blk.clone(), "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"go on\"}]}]}"])))
+    let last = jitems(jget(bb, "messages")).len() - 1u64
+    let ob = apply_loop_guard(bb)
+    let oc = jitems(jget(jitems(jget(ob, "messages"))[last], "content"))
+    assert oc.len() == 2u64
+    assert jstr_of(jget(oc[1], "type")) == "text"
+    assert jstr_of(jget(oc[1], "text")).contains(LG_NOTE)
+    // text loop: same planning sentence in 3 assistant turns
+    let plan = "{\"role\":\"assistant\",\"content\":\"I need to read the key files first before I can decide anything.\"},"
+    let t = jparse(std.bytes.of_str(lg_cat(["{\"messages\":[{\"role\":\"user\",\"content\":\"go\"},", plan.clone(), "{\"role\":\"user\",\"content\":\"and?\"},", plan.clone(), "{\"role\":\"user\",\"content\":\"and?\"},", plan, "{\"role\":\"user\",\"content\":\"and?\"}]}"])))
+    let msgs = jitems(jget(t, "messages"))
+    // history ends with an assistant message -> that one gets the note
+    assert detect_loop(msgs) == LG_HINT_MSG
+    let o = apply_loop_guard(t)
+    let om = jitems(jget(o, "messages"))
+    assert jstr_of(jget(om[om.len() - 1u64], "content")).contains(LG_HINT_MSG)
+}
+
+// One entry point for the gateway: skill text into the system prompt, then Loop Guard on the
+// (possibly rewritten) messages. Both no-ops when nothing is enabled. DB errors -> body unchanged.
+pub fn plugins_apply(move body: std.json.Value, dialect: str) -> std.json.Value needs { sql.Db } fails { sql.Error } {
+    let text = plugins_system_text()?
+    let body = if text == "" { body } else { inject_plugins(body, dialect, text) }
+    let lg = try { plugin_on("loopguard")? } catch {
+        _ => false,
+    }
+    if lg { apply_loop_guard(body) } else { body }
+}
