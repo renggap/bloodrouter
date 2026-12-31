@@ -170,6 +170,10 @@ try {
   chk("table shows weighted mode", (await evaljs(`[...document.querySelectorAll('tr')].some(r=>r.textContent.includes('combo-e2e')&&r.querySelector('code')?.textContent==='weighted')`)));
   await evaljs(`document.querySelector('[data-edit=combos][data-id="${c.id}"]').click()`); await sleep(300);
   chk("edit preselects weighted and shows wt", (await evaljs("document.querySelector('#f_kind').value")) === "weighted" && (await evaljs("document.querySelectorAll('[data-stepw]').length")) === 2);
+  // '+ Add combo' after an edit/save session must give a fresh form, not the edited combo
+  await evaljs(`document.querySelector('[data-toggle=combo]').click()`); await sleep(200);
+  await evaljs(`document.querySelector('[data-toggle=combo]').click()`); await sleep(200);
+  chk("+ Add combo resets to a fresh New combo form", (await evaljs("document.querySelector('form[data-on=combo] input[name=id]').value")) === "" && (await evaljs("document.querySelector('form[data-on=combo] input[name=name]').value")) === "" && (await evaljs("document.querySelector('#f_kind').value")) === "fallback" && (await evaljs("document.querySelectorAll('#csteps li[data-step]').length")) === 0 && (await evaljs("document.querySelector('#cform-h').textContent")) === "New combo");
   // empty combo rejected client-side
   await evaljs(`(async()=>{while(document.querySelector('#csteps [data-stepdel]')){document.querySelector('#csteps [data-stepdel]').click();await new Promise(r=>setTimeout(r,50))}})()`); await sleep(150);
   chk("all steps removed", (await evaljs("document.querySelectorAll('#csteps li[data-step]').length")) === 0);

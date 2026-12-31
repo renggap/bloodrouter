@@ -186,6 +186,8 @@ fn combo_rotate(name: str, entries: Vec<ComboEntry>) -> Vec<ComboEntry> needs { 
 // per-combo smooth weighted round-robin state: current weights, one Vec per combo name
 pub shareable service ComboTurn {
     fn pick(name: str, weights: Vec<i64>) -> (u64, Vec<i64>)
+    // drop the saved state (combo edited: new weights, or deleted); the next pick starts fresh at step 0
+    fn forget(name: str)
 }
 
 pub layer ComboTurn.Live(move st: std.sync.Mutex<std.Map<str, Vec<i64>>>): ComboTurn {
@@ -194,11 +196,15 @@ pub layer ComboTurn.Live(move st: std.sync.Mutex<std.Map<str, Vec<i64>>>): Combo
             // fresh combo starts at zero current weights (not at weights), so the first pick is step 0
             let zero: Vec<i64> = []
             for _ in 0u64..weights.len() { zero.push(0i64) }
-            let cw = match m.get_cloned(name.clone()) { .Some(v) => v, .None => zero }
+            // step count changed since the last turn -> stale state, start over
+            let cw = match m.get_cloned(name.clone()) { .Some(v) => if v.len() == weights.len() { v } else { zero }, .None => zero }
             let (idx, next) = combo_pick(weights, cw)
             m.insert(name.clone(), next.clone())
             (idx, next)
         }
+    }
+    fn forget(name: str) {
+        st.with { mut m => let _ = m.remove(name) }
     }
 }
 

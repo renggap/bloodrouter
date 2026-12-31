@@ -53,7 +53,7 @@ pub struct OrderResp { ok: bool, priorities: Vec<ProviderPriority> }
 @derive(std.Json)
 pub struct ProviderPriority { id: str = "", priority: i64 = 0i64 }
 
-pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, Breaker, http.Client } fails { sql.Error, std.os.Errno } {
+pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, Breaker, http.Client, ComboTurn } fails { sql.Error, std.os.Errno } {
     let rid = meta.route_id
     let m = http.Request.method(req)
     if rid == R_PLUGINS { return http.Response.json(200u16, PluginList { items: plugins_list()? }) }
@@ -147,7 +147,7 @@ pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { s
         if d.id == "" { return json_err(400u16, "missing id") }
         if res == 0u32 { provider_delete(d.id)? }
         if res == 1u32 { key_delete(d.id)? }
-        if res == 2u32 { combo_delete(d.id)? }
+        if res == 2u32 { match combo_get(d.id.clone())? { .Some(c) => ComboTurn.forget(c.name), .None => () }; combo_delete(d.id)? }
         return http.Response.json(200u16, IdResp { ok: true, id: d.id })
     }
     if m == .Post {
@@ -209,6 +209,7 @@ pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { s
             r.updated_at = now.clone()
             if r.created_at == "" { r.created_at = now }
             combo_save(move r.clone())?
+            ComboTurn.forget(r.name)
             return http.Response.json(200u16, IdResp { ok: true, id: r.id })
         }
     }
