@@ -12,8 +12,8 @@ pkill -f "test/mock-upstream.js" 2>/dev/null; sleep 0.3
 rm -f "$BLOODROUTER_DB"*
 bun test/mock-upstream.js > $OUT/mock.log 2>&1 &
 MOCK=$!
-# BR_BIN: binary under test (default ./bloodrouter in repo root). Never point at a running prod path.
-"${BR_BIN:-./bloodrouter}" > "$LOG" 2>&1 &
+# BR_BIN: binary under test (default ./target/bloodrouter). Never the repo root or a running prod path.
+"${BR_BIN:-./target/bloodrouter}" > "$LOG" 2>&1 &
 BR=$!
 trap 'kill $BR $MOCK 2>/dev/null' EXIT
 sleep 1.2

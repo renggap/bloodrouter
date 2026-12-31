@@ -42,7 +42,7 @@ chmod +x bloodrouter && ./bloodrouter        # data/bloodrouter.db next to the b
 From source (needs [Blood](https://github.com/anomalyco/blood) 0.0.28):
 
 ```
-blood build -o bloodrouter && ./bloodrouter
+blood build -o target/bloodrouter && ./target/bloodrouter
 ```
 
 No env config. Port, data path and caps are hardcoded (`server.blood`, `package.blood`).

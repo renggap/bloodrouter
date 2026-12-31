@@ -4,8 +4,8 @@
 set -u
 cd "$(dirname "$0")/.."
 export OUT=/tmp/bloodrouter-test PORT=20995; mkdir -p "$OUT"; export BLOODROUTER_DB=$OUT/bloodrouter.db
-# BR: binary under test. Default ./bloodrouter (release build in repo root); never point at a running prod path.
-BR_BIN=${BR_BIN:-./bloodrouter}
+# BR: binary under test. Default ./target/bloodrouter (never the repo root: that is the systemd ExecStart path in prod).
+export BR_BIN=${BR_BIN:-./target/bloodrouter}
 pkill -f "test/mock-upstream.js" 2>/dev/null; sleep 0.3
 bash test/smoke.sh > "$OUT/smoke.txt" 2>&1; echo "smoke: $(tail -1 "$OUT/smoke.txt")"
 bun test/mock-upstream.js > "$OUT/mock.log" 2>&1 & MOCK=$!
