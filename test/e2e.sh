@@ -11,6 +11,8 @@ bash test/smoke.sh > "$OUT/smoke.txt" 2>&1; echo "smoke: $(tail -1 "$OUT/smoke.t
 bun test/mock-upstream.js > "$OUT/mock.log" 2>&1 & MOCK=$!
 start_br() { "$BR_BIN" > "$OUT/br.log" 2>&1 & BR=$!; sleep 1.5; }
 start_br
+# dashboard JS must parse: a broken ui.blood string would otherwise serve a dead page and every UI suite fails at login with no cause
+bun -e 'const h=await (await fetch("http://127.0.0.1:20995/")).text();const js=[...h.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).join("\n");try{new Function(js);console.log("ui js: parses")}catch(e){console.log("FAIL ui js syntax: "+e.message);process.exit(1)}' || { echo "FAIL dashboard JS does not parse"; kill $BR $MOCK; exit 1; }
 trap 'kill $BR $MOCK 2>/dev/null' EXIT
 for t in "ui.ts http://127.0.0.1:20995" "ui-plugins.ts http://127.0.0.1:20995"; do
   echo "=== $t"; PW=smoke-pass-1 bun test/$t 2>&1 | grep -v "^ok "

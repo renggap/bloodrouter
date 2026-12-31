@@ -83,7 +83,7 @@ pub layer Breaker.Live(move st: std.sync.Mutex<std.Map<str, Brk>>): Breaker need
 // A combo (by name) is an ordered fallback list of {providerId, model}; otherwise match provider `models`.
 // "Name/model" pins one provider by name (prefix stripped before upstream). Bare names keep the default route.
 // Returns (provider, upstream model, combo name or ""). Skips inactive providers and open breakers.
-fn pick_provider(model: str) -> Option<(ProviderRow, str, str)> needs { sql.Db, Breaker, ComboRR, std.sys.Random } fails { sql.Error, std.os.Errno } {
+fn pick_provider(model: str) -> Option<(ProviderRow, str, str)> needs { sql.Db, Breaker, ComboTurn } fails { sql.Error, std.os.Errno } {
     // Circuit Breaker plugin (dashboard switch, default on): off = every active provider is eligible.
     let cb = try { plugin_on("breaker")? } catch {
         _ => true,
@@ -103,7 +103,7 @@ fn pick_provider(model: str) -> Option<(ProviderRow, str, str)> needs { sql.Db, 
             let cname = c.name.clone()
             // fallback: as listed. round-robin / weighted: chosen step first, rest in list order (wrapping),
             // so the remaining steps are still the fallback order for ComboLane.
-            let entries = if c.kind == "round-robin" || c.kind == "weighted" { combo_rotate(cname.clone(), c.kind.clone(), combo_entries(c.clone()))? } else { combo_entries(c.clone()) }
+            let entries = if c.kind == "round-robin" || c.kind == "weighted" { combo_rotate(cname.clone(), combo_entries(c.clone()))? } else { combo_entries(c.clone()) }
             for e in entries {
                 let p = provider_get(e.provider_id.clone())?
                 if p is .None { continue }
@@ -143,32 +143,38 @@ fn combo_entries(c: ComboRow) -> Vec<ComboEntry> {
     out
 }
 
-// Pick the starting index for a round-robin / weighted combo. Pure; callers do the eligibility filtering.
-// round-robin: counter per name, first request hits step 0. weighted: cumulative weight, w<=0 counts as 1.
-pub fn combo_pick(kind: str, weights: Vec<i64>, rr: u64, r: i64) -> u64 {
+// Smooth weighted round-robin (nginx/LEGO): every step gains its weight each turn, the heaviest is picked
+// and loses the total. Deterministic and exact: weights 2 and 1 over 15 turns -> 10 / 5 (A B A A B A ...).
+// round-robin = every weight 1 (A B C A B C). Pure: returns the picked index and the new current weights.
+pub fn combo_pick(weights: Vec<i64>, cw: Vec<i64>) -> (u64, Vec<i64>) {
     let n = weights.len()
-    if n == 0u64 { return 0u64 }
-    if kind == "weighted" {
-        let rem = r
-        for i in 0u64..n {
-            let w = match weights.get_view(i) { .Some(v) => v, .None => 1i64 }
-            let w = if w > 0i64 { w } else { 1i64 }
-            if rem < w { return i }
-            rem = rem - w
-        }
-        return n - 1u64
-    }
-    rr % n
-}
-
-// Rotate `entries` so the picked step is first; the rest follow in list order (wrapping).
-// ponytail: one in-memory counter per combo name, resets on restart; persist in kv if fairness across restarts matters.
-fn combo_rotate(name: str, kind: str, entries: Vec<ComboEntry>) -> Vec<ComboEntry> needs { ComboRR, std.sys.Random } fails { std.os.Errno } {
-    let weights: Vec<i64> = []
-    for e in entries.clone() { weights.push(e.weight) }
+    if n == 0u64 { return (0u64, cw.clone()) }
     let total: i64 = 0i64
     for w in weights.clone() { total = total + (if w > 0i64 { w } else { 1i64 }) }
-    let start = combo_pick(kind, weights, ComboRR.next(name), random_below(if total > 0i64 { total } else { 1i64 })?)
+    let out: Vec<i64> = []
+    for i in 0u64..n {
+        let w = match weights.get_view(i) { .Some(v) => v, .None => 1i64 }
+        let w = if w > 0i64 { w } else { 1i64 }
+        let c = match cw.get_view(i) { .Some(v) => v, .None => 0i64 }
+        out.push(c + w)
+    }
+    let best: u64 = 0u64
+    let best_v: i64 = out.get_cloned(0u64) ?? 0i64
+    for i in 1u64..n {
+        let v = out.get_cloned(i) ?? 0i64
+        if v > best_v { best = i; best_v = v }
+    }
+    let _ = try { out.set(best, best_v - total)? } catch { _ => () }
+    (best, out)
+}
+
+// Rotate `entries` so the picked step is first; the rest follow in list order (wrapping) and stay the
+// fallback chain for ComboLane. An ineligible step still consumes its turn (counter advanced above).
+// ponytail: one in-memory state per combo name, resets on restart; persist in kv if fairness across restarts matters.
+fn combo_rotate(name: str, entries: Vec<ComboEntry>) -> Vec<ComboEntry> needs { ComboTurn } fails { std.os.Errno } {
+    let weights: Vec<i64> = []
+    for e in entries.clone() { weights.push(e.weight) }
+    let (start, _) = ComboTurn.pick(name, weights)
     let out: Vec<ComboEntry> = []
     let n = entries.len()
     for i in 0u64..n {
@@ -177,18 +183,21 @@ fn combo_rotate(name: str, kind: str, entries: Vec<ComboEntry>) -> Vec<ComboEntr
     out
 }
 
-// round-robin counters, one per combo name
-pub shareable service ComboRR {
-    fn next(name: str) -> u64
+// per-combo smooth weighted round-robin state: current weights, one Vec per combo name
+pub shareable service ComboTurn {
+    fn pick(name: str, weights: Vec<i64>) -> (u64, Vec<i64>)
 }
 
-pub layer ComboRR.Live(move st: std.sync.Mutex<std.Map<str, u64>>): ComboRR {
-    fn next(name: str) -> u64 {
+pub layer ComboTurn.Live(move st: std.sync.Mutex<std.Map<str, Vec<i64>>>): ComboTurn {
+    fn pick(name: str, weights: Vec<i64>) -> (u64, Vec<i64>) {
         st.with { mut m =>
-            // returns 0 on the first call so the first request hits step 0
-            let n = match m.get_view(name.clone()) { .Some(v) => v, .None => 0u64 }
-            m.insert(name.clone(), n + 1u64)
-            n
+            // fresh combo starts at zero current weights (not at weights), so the first pick is step 0
+            let zero: Vec<i64> = []
+            for _ in 0u64..weights.len() { zero.push(0i64) }
+            let cw = match m.get_cloned(name.clone()) { .Some(v) => v, .None => zero }
+            let (idx, next) = combo_pick(weights, cw)
+            m.insert(name.clone(), next.clone())
+            (idx, next)
         }
     }
 }
@@ -282,7 +291,7 @@ fn models_response() -> ModelsResp needs { sql.Db } fails { sql.Error } {
 
 // ---- entry from server.blood ----
 pub fn gateway(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs {
-    sql.Db, std.sys.Clock, http.PipeLane, http.Client, Xlate, Breaker, ComboSteps, ComboRR, std.sys.Random,
+    sql.Db, std.sys.Clock, http.PipeLane, http.Client, Xlate, Breaker, ComboSteps, ComboTurn,
 } fails { sql.Error, http.ClientError } {
     let rid = meta.route_id
     let key = bearer_key(req)
@@ -508,19 +517,37 @@ test "split_pin: Name/model, bare, leading slash" {
     match split_pin("/x") { .None => (), .Some(_) => assert(false) }
 }
 
-test "combo_pick: round-robin starts at 0 and wraps; weighted respects r" {
-    let w: Vec<i64> = [1i64, 1i64, 1i64]
-    assert(combo_pick("round-robin", w.clone(), 0u64, 0i64) == 0u64)
-    assert(combo_pick("round-robin", w.clone(), 1u64, 0i64) == 1u64)
-    assert(combo_pick("round-robin", w.clone(), 3u64, 0i64) == 0u64)
-    // weights 1,3,1 -> r in [0,1) step0, [1,4) step1, [4,5) step2
-    let w2: Vec<i64> = [1i64, 3i64, 1i64]
-    assert(combo_pick("weighted", w2.clone(), 0u64, 0i64) == 0u64)
-    assert(combo_pick("weighted", w2.clone(), 0u64, 1i64) == 1u64)
-    assert(combo_pick("weighted", w2.clone(), 0u64, 3i64) == 1u64)
-    assert(combo_pick("weighted", w2.clone(), 0u64, 4i64) == 2u64)
-    // weight <= 0 counts as 1
-    assert(combo_pick("weighted", [0i64, 1i64], 0u64, 1i64) == 1u64)
-    assert(combo_pick("weighted", [0i64, 1i64], 0u64, 0i64) == 0u64)
-    assert(combo_pick("weighted", [], 0u64, 0i64) == 0u64)
+test "combo_pick: smooth weighted rr is exact (15 turns, w 2:1 -> 10/5); equal weights alternate" {
+    // weights 2,1: sequence A A B repeating
+    let w: Vec<i64> = [2i64, 1i64]
+    let cw: Vec<i64> = []
+    let a: i64 = 0i64
+    let b: i64 = 0i64
+    let seq: Vec<u64> = []
+    for _ in 0u64..15u64 {
+        let (i, next) = combo_pick(w.clone(), cw.clone())
+        cw = next
+        seq.push(i)
+        if i == 0u64 { a = a + 1i64 } else { b = b + 1i64 }
+    }
+    assert(a == 10i64)
+    assert(b == 5i64)
+    // exact sequence, not just totals: A B A A B A ... (A never twice in a row at the start, spreads evenly)
+    assert((seq.get_cloned(0u64) ?? 9u64) == 0u64)
+    assert((seq.get_cloned(1u64) ?? 9u64) == 1u64)
+    assert((seq.get_cloned(2u64) ?? 9u64) == 0u64)
+    assert((seq.get_cloned(3u64) ?? 9u64) == 0u64)
+    assert((seq.get_cloned(4u64) ?? 9u64) == 1u64)
+    assert((seq.get_cloned(5u64) ?? 9u64) == 0u64)
+    // round-robin = equal weights: A B C A B C
+    let (i0, n0) = combo_pick([1i64, 1i64, 1i64], [])
+    let (i1, n1) = combo_pick([1i64, 1i64, 1i64], n0)
+    let (i2, n2) = combo_pick([1i64, 1i64, 1i64], n1)
+    let (i3, _) = combo_pick([1i64, 1i64, 1i64], n2)
+    assert(i0 == 0u64 && i1 == 1u64 && i2 == 2u64 && i3 == 0u64)
+    // weight <= 0 counts as 1; empty -> 0
+    let (z, _) = combo_pick([0i64, 1i64], [])
+    assert(z == 0u64)
+    let (e, _) = combo_pick([], [])
+    assert(e == 0u64)
 }

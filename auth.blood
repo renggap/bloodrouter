@@ -49,14 +49,6 @@ pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno }
     hex(std.sys.Random.bytes(n)?.view_of())
 }
 
-// uniform-enough 0..bound-1 from 8 random bytes (modulo bias is 2^-64 * bound, negligible). bound >= 1.
-pub fn random_below(bound: i64) -> i64 needs { std.sys.Random } fails { std.os.Errno } {
-    let b = std.sys.Random.bytes(8u64)?
-    let v: u64 = 0u64
-    for i in 0u64..8u64 { v = (v << 8u64) | b[i].to_u64() }
-    (v % bound.to_u64()).to_i64()
-}
-
 // ---- password ----
 // Stored: "argon2id$m$t$p$salt_hex$tag_hex". Verify = recompute + constant-time compare.
 pub fn hash_password(pw: str) -> str needs { std.sys.Random } fails { std.crypto.Argon2Error, std.os.Errno } {

@@ -151,9 +151,25 @@ try {
   chk("combo saved", !!c, JSON.stringify(combos));
   chk("combo steps order = [m-a via p2, sonnet via nl-provider] (after drag+remove)", JSON.stringify((c?.models||[]).map((s: any) => ({ providerId: s.providerId, model: s.model }))) === JSON.stringify([{ providerId: p2.id, model: "m-a" }, { providerId: p1.id, model: "sonnet" }]), JSON.stringify(c?.models));
   chk("combo steps carry weight 1 by default", (c?.models||[]).every((s: any) => s.weight === 1), JSON.stringify(c?.models));
+  chk("combo saved as fallback by default", c?.kind === "fallback", JSON.stringify(c?.kind));
+  chk("table has Mode column showing kind", (await evaljs(`[...document.querySelectorAll('tr')].some(r=>r.textContent.includes('combo-e2e')&&r.querySelector('code')?.textContent==='fallback')`)));
+  chk("mode select present with 3 modes", (await evaljs("document.querySelectorAll('#f_kind option').length")) === 3 && (await evaljs("document.querySelector('#f_kind').value")) === "fallback");
+  chk("fallback: steps draggable, no wt input, fallback hint", (await evaljs("document.querySelector('#csteps li[data-step]').getAttribute('draggable')==='true' && !document.querySelector('[data-stepw]') && /Drag steps/.test(document.querySelector('#kindhint').textContent)")));
+  await evaljs(`(async()=>{const k=document.querySelector('#f_kind');k.value='weighted';k.dispatchEvent(new Event('change',{bubbles:true}));})()`); await sleep(150);
+  chk("weighted: wt input per step, not draggable, share hint", (await evaljs("document.querySelectorAll('[data-stepw]').length")) === 2 && (await evaljs("document.querySelector('#csteps li[data-step]').getAttribute('draggable')==='false' && /weight \\/ total/.test(document.querySelector('#stepshint').textContent)")));
+  await evaljs(`(async()=>{const k=document.querySelector('#f_kind');k.value='round-robin';k.dispatchEvent(new Event('change',{bubbles:true}));})()`); await sleep(150);
+  chk("round-robin: no wt input, not draggable", (await evaljs("!document.querySelector('[data-stepw]') && document.querySelector('#csteps li[data-step]').getAttribute('draggable')==='false'")));
+  await evaljs(`(async()=>{const k=document.querySelector('#f_kind');k.value='weighted';k.dispatchEvent(new Event('change',{bubbles:true}));
+    const w=document.querySelectorAll('[data-stepw]');w[0].value='3';w[0].dispatchEvent(new Event('change',{bubbles:true}));})()`); await sleep(150);
+  chk("weight edit lands in hidden models", (await evaljs("JSON.parse(document.querySelector('#f_models').value)[0].weight")) === 3);
+  await evaljs(`document.querySelector('form[data-on=combo] [type=submit]').click()`); await sleep(600);
+  const combos2 = (await (await fetch(`${base}/api/combos`, { headers: { cookie: await cookie() } })).json()).items as any[];
+  const c2 = combos2.find((x: any) => x.name === "combo-e2e");
+  chk("combo saved as weighted with w=3 on step 1", c2?.kind === "weighted" && c2?.models?.[0]?.weight === 3, JSON.stringify(c2));
   await go("combos");
+  chk("table shows weighted mode", (await evaljs(`[...document.querySelectorAll('tr')].some(r=>r.textContent.includes('combo-e2e')&&r.querySelector('code')?.textContent==='weighted')`)));
   await evaljs(`document.querySelector('[data-edit=combos][data-id="${c.id}"]').click()`); await sleep(300);
-  chk("edit combo loads steps into builder", (await evaljs("document.querySelectorAll('#csteps li[data-step]').length")) === 2 && (await evaljs("document.querySelector('#cform-h').textContent")) === "Edit combo");
+  chk("edit preselects weighted and shows wt", (await evaljs("document.querySelector('#f_kind').value")) === "weighted" && (await evaljs("document.querySelectorAll('[data-stepw]').length")) === 2);
   // empty combo rejected client-side
   await evaljs(`(async()=>{while(document.querySelector('#csteps [data-stepdel]')){document.querySelector('#csteps [data-stepdel]').click();await new Promise(r=>setTimeout(r,50))}})()`); await sleep(150);
   chk("all steps removed", (await evaljs("document.querySelectorAll('#csteps li[data-step]').length")) === 0);
