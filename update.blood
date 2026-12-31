@@ -133,9 +133,17 @@ fn sh_escape(s: str) -> str {
 }
 
 fn exe_path() -> str needs { std.sys.Process } {
-    try { std.sys.Process.self_path()? } catch {
+    // /proc/self/exe reads "<path> (deleted)" once the running inode was replaced on disk (manual swap while
+    // running). The file at <path> is the real target; strip the marker or mv/chmod aim at a nonexistent name.
+    let p = try { std.sys.Process.self_path()? } catch {
         _ => return "/home/bloodrouter/bloodrouter",
     }
+    strip_deleted(p)
+}
+
+fn strip_deleted(p: str) -> str {
+    let del = " (deleted)"
+    if p.ends_with(del) { p[0..p.len() - del.len()].clone() } else { p }
 }
 
 // Latest release, cached in kv for CHECK_TTL_S. Returns the parsed info or .None on any failure (offline,
@@ -271,9 +279,10 @@ pub fn handle_update_apply(_req: http.Request) -> http.Response needs { sql.Db, 
     }
     // Atomic swap: rename the running binary to .prev, move the new one into place, fix mode.
     let swap = "chmod 755 ${sh_escape(new_path)} && rm -f ${sh_escape(exe)}.prev && mv ${sh_escape(exe)} ${sh_escape(exe)}.prev && mv ${sh_escape(new_path)} ${sh_escape(exe)} && rm -f ${sh_escape(sum_path)}"
-    if run(swap, dir) is .None {
+    let (swapped, sout) = run_verbose(swap, dir)
+    if !swapped {
         let _ = run("mv ${sh_escape(exe)}.prev ${sh_escape(exe)} 2>/dev/null; rm -f ${sh_escape(new_path)}", dir)
-        return json_err(500u16, "could not replace binary (check write permission on ${dir})")
+        return json_err(500u16, "could not replace binary: ${brief(sout)}")
     }
     let _ = try { kv_set("update", "release", "")? } catch {
         _ => (),
@@ -313,6 +322,13 @@ pub layer Restarter.Live(cmd: str): Restarter needs { std.sys.Process } {
 }
 
 // ---- tests ----
+test "exe_path strips the kernel's (deleted) marker" {
+    assert strip_deleted("/home/bloodrouter/bloodrouter (deleted)") == "/home/bloodrouter/bloodrouter"
+    assert strip_deleted("/home/bloodrouter/bloodrouter") == "/home/bloodrouter/bloodrouter"
+    // no space before the marker: not the kernel's suffix, left alone
+    assert strip_deleted("/x/(deleted)") == "/x/(deleted)"
+}
+
 test "semver compare" {
     assert semver_cmp("0.1.1", "0.1.1") == 0i64
     assert semver_cmp("v0.1.2", "0.1.1") == 1i64
