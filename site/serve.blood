@@ -1,0 +1,81 @@
+/// Static preview of target/site-dist with Cloudflare-Pages-like trailing-slash handling. Usage (from repo root): blood run site/serve.blood -- [dir] [port]
+/// ponytail: one route id for everything (a catch-all is what Pages does too); the path decides the file.
+namespace serve_preview
+
+/// Route ids must be unique per path (the router rejects a shared id). 1 = /, 2 = /assets/{name}, 3..6 = the two pages, 10+i = the literal list.
+const R_ROOT: u32 = 1u32
+const R_ASSET: u32 = 2u32
+const R_FILE_BASE: u32 = 10u32
+const FILES: Vec<str> = ["/404.html", "/llms.txt", "/site.webmanifest", "/favicon.svg", "/logo.svg", "/og.png", "/shot-providers-dark.png", "/shot-providers-light.png", "/shot-usage-dark.png", "/shot-usage-light.png"]
+
+fn content_type(path: str) -> str {
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".css") { return "text/css" }
+    if path.ends_with(".js") { return "text/javascript" }
+    if path.ends_with(".svg") { return "image/svg+xml" }
+    if path.ends_with(".png") { return "image/png" }
+    if path.ends_with(".webmanifest") { return "application/manifest+json" }
+    if path.ends_with(".json") { return "application/json" }
+    if path.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+fn file_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch {
+        _ => false,
+    }
+}
+
+/// `/docs/` and `/docs` -> `<root>/docs/index.html` (Pages serves both); 404 -> `<root>/404.html` with status 404.
+fn resolve(root: str, path: str) -> (str, u16) needs { std.sys.Fs } {
+    let rel = if path.starts_with("/") { path[1u64..path.len()].clone() } else { path.clone() }
+    while rel.ends_with("/") { rel = rel[0u64..rel.len() - 1u64].clone() }
+    if rel.len() == 0u64 { return ("${root}/index.html", 200u16) }
+    // index first: `Fs.exists` is true for directories too, and reading one fails
+    let index = "${root}/${rel}/index.html"
+    if file_exists(index) { return (index, 200u16) }
+    let direct = "${root}/${rel}"
+    if file_exists(direct) { return (direct, 200u16) }
+    ("${root}/404.html", 404u16)
+}
+
+pub layer Preview.Live(move root: str): http.Exchange needs { std.sys.Fs, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // Every literal the site build emits; the router has no catch-all, and this list is the sitemap.
+        b.add(.Get, "/", R_ROOT)?
+        b.add(.Get, "/assets/{name}", R_ASSET)?
+        b.add(.Get, "/docs/index.html", 3u32)?
+        b.add(.Get, "/docs", 4u32)?
+        b.add(.Get, "/changelog/index.html", 5u32)?
+        b.add(.Get, "/changelog", 6u32)?
+        for i in 0..FILES.len() {
+            b.add(.Get, "${FILES[i]}", R_FILE_BASE + i.to_u32())?
+        }
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let path = std.text.from_utf8_slice(http.Request.path(req)) ?? "/"
+        let body = try {
+            let (file, status) = resolve(root, path)
+            http.Response.bytes(status, std.sys.Fs.read(file)?).with_content_type(content_type(file))
+        } catch {
+            std.sys.IoError { .. } => http.Response.text(404u16, "not found"),
+        }
+        .Reply(body)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError, std.Malformed, http.RouteConflict, std.os.Errno } {
+    let args = std.os.args()
+    let root = if args.len() > 0u64 { args[0].clone() } else { "../target/site-dist".clone() }
+    let port = try { if args.len() > 1u64 { std.num.parse_u64(args[1])?.to_u16() } else { 20997u16 } } catch {
+        _ => 20997u16,
+    }
+    provide { std.sys.Host, http.WorkerLane.None, http.Ticker.None, http.SseHub.Memory(.{}), std.tasks.PoolTasks, http.DnsLookup, http.PipeLane.None, Preview.Live(root.clone()) } {
+        let (srv, handle) = http.BoundServer.bind(.{ addr: http.ANY_ADDR, port, drain_ms: 2000u64 })?
+        defer handle.release()
+        std.sys.Stdio.eprintln("preview ${root} at http://127.0.0.1:${srv.port()}/ (binds all interfaces, static files only)")
+        srv.run()?
+    }
+    0u8
+}

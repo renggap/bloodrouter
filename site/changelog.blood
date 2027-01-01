@@ -3,11 +3,11 @@ namespace site
 
 pub fn changelog(css: str, canonical: str, logo_url: str) -> str {
     let head = page_head("Changelog: bloodrouter", "Every bloodrouter release with its changes.", canonical, false)
-    head.styles = css
+    head.styles = [css.clone()]
     web.page(head) { v =>
         skip_link(mut v)
         header(true, logo_url, mut v)
-        v.main_el(class: "page", id: "main") { v =>
+        v.main(class: "page", id: "main") { v =>
             v.div(class: "container container--narrow") { v =>
                 v.el("article", class: "prose") { v =>
                     v.h1 { v => v.text("Changelog") }

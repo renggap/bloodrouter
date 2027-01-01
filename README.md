@@ -5,7 +5,7 @@
 # bloodrouter
 
 AI gateway for **custom providers only**: any OpenAI- or Anthropic-compatible endpoint you point it at.
-100% [Blood](https://github.com/anomalyco/blood) 0.0.28. Single password, dashboard on `:20130`.
+100% [Blood](https://github.com/anomalyco/blood) 0.0.30. Single password, dashboard on `:20130`.
 
 > [!NOTE]
 > **Tiny footprint.** 9.9 MB binary, single thread, **3.5 MB heap idle, 5.5 MB after 600 streamed requests at 50 concurrency** (all 200). Runs on the smallest VPS. See [Footprint](#footprint).
@@ -39,11 +39,14 @@ curl -L -o bloodrouter https://github.com/renggap/bloodrouter/releases/latest/do
 chmod +x bloodrouter && ./bloodrouter        # data/bloodrouter.db next to the binary, :20130
 ```
 
-From source (needs [Blood](https://github.com/anomalyco/blood) 0.0.28):
+From source (needs [Blood](https://github.com/anomalyco/blood) 0.0.30; `workspace.blood` pins it, so `blood` dispatches 0.0.30 even if another version is the global default):
 
 ```
+blood pkg update   # once after a clone or a toolchain bump: re-locks the stdlib deps to the pinned tag
 blood build -o target/bloodrouter && ./target/bloodrouter
 ```
+
+Never `blood build -o bloodrouter` at the repo root: that path is the systemd binary in prod.
 
 No env config. Port, data path and caps are hardcoded (`server.blood`, `package.blood`).
 
@@ -55,7 +58,7 @@ One binary, one thread, one SQLite file. Built to sit on the smallest VPS withou
 |----------------|------------------------------------------------------------------------------------|
 | Binary         | 9.9 MB, dynamically linked ELF (glibc `libm` only), no runtime to install          |
 | Threads        | 1                                                                                  |
-| Heap idle      | 3.5 MB (`Pss_Anon`; RSS 12 MB incl. the binary and libc mapped from disk)         |
+| Heap idle      | 3.5 MB (`Pss_Anon`; RSS 11.5 MB incl. the binary and libc mapped from disk)       |
 | Heap under load| 5 MB peak during 600 streamed requests at 50 concurrency, 5.5 MB after             |
 | Disk           | one SQLite file, `data/bloodrouter.db`. Usage history capped at 1000 rows; daily and monthly aggregates are permanent and tiny |
 | Dependencies   | none beyond libc. No Redis, no DB server, no Node, no container                     |
@@ -86,8 +89,8 @@ Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`
 
 ```
 blood check
-blood test         # 46 unit (auth, json, stream, translate, xlate, plugins, gateway; incl. property tests)
-bash test/e2e.sh   # everything: smoke (91 checks), dashboard ui.ts / ui-plugins.ts on the seeded db, ui6.ts on a fresh db, via headless chrome CDP
+blood test         # 54 unit (47 root + 7 site: auth, json, stream, translate, xlate, plugins, gateway; incl. property tests)
+bash test/e2e.sh   # everything: smoke (93 checks), dashboard ui.ts / ui-plugins.ts on the seeded db, ui6.ts on a fresh db, via headless chrome CDP
 bash test/footprint.sh  # heap idle/peak/after under 600 streamed requests at 50 concurrency (isolated instance)
 ```
 
@@ -105,6 +108,10 @@ Smoke needs `bun`, `curl` and `google-chrome`. Everything runs on an isolated in
 
 Built with [Blood](https://github.com/anomalyco/blood). Dashboard styling after [JokoUI](https://github.com/rayasabari/joko-ui) (MIT).
 
+## License
+
+MIT, see [LICENSE](LICENSE). Website: <https://bloodrouter.pages.dev> (source in `site/`, `scripts/site.sh build|deploy`).
+
 ## Not built
 
-Images/audio, round-robin combos, cost tracking, per-IP login limit (limiter is global, `http.RequestMeta` exposes no peer addr), blood-web client.
+Images/audio, round-robin combos, cost tracking, per-IP login limit (limiter is global, `http.RequestMeta` exposes no peer addr), dashboard as a blood-web app (it is one hand-written JS string in `ui.blood`; only the marketing site uses blood-web).

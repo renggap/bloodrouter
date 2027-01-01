@@ -4,7 +4,9 @@ namespace site
 pub const GITHUB_MARK: str = "M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
 
 /// Feature icons keyed by `Feature.icon`: 24x24, stroke = currentColor.
-pub fn icon(name: str, mut v: web.View<web.Empty>) {
+/// Hand-drawn in the same 1.8 px stroke as the dashboard's icons, so site and product read as one set.
+/// Each shape is the feature itself (providers = boxes, xlate = two arrows, combo = nodes, key, plug, panel).
+pub fn icon(name: str, mut v: web.View<()>) {
     v.el("svg", decorative: true) { v =>
         v.attr("viewBox", "0 0 24 24")
         v.attr("fill", "none")
@@ -48,7 +50,7 @@ pub fn icon(name: str, mut v: web.View<web.Empty>) {
 pub const THEME_INIT: str = "(function(){try{var t=localStorage.getItem('bw:data-theme');if(t)document.documentElement.setAttribute('data-theme',t)}catch(e){}})()"
 
 /// Head with canonical, Open Graph, Twitter, JSON-LD. `canonical` must be an absolute URL.
-/// 0.0.28 rule: `Head` fields are `view str`, so they may only borrow fn parameters, never locals.
+/// `Head.title/description/canonical` are `view str`, so they may only borrow fn parameters, never locals.
 pub fn page_head(title: str, desc: str, canonical: str, noindex: bool) -> web.Head {
     let more = head_tags(title, desc, canonical)
     web.Head {
@@ -57,32 +59,31 @@ pub fn page_head(title: str, desc: str, canonical: str, noindex: bool) -> web.He
         canonical,
         icon: "/favicon.svg",
         theme_color: "#111827",
-        styles: "", // set by main.blood: the hashed stylesheet URL
+        styles: [], // set by the page fn: the hashed stylesheet URL
         noindex,
         more: move more,
     }
 }
 
-priv fn head_tags(title: str, desc: str, canonical: str) -> Vec<web.Tag> {
+priv fn head_tags(title: str, desc: str, canonical: str) -> Vec<web.Head.Tag> {
     let og_image = "${ORIGIN}/og.png"
-    let more: Vec<web.Tag> = [
-        web.Tag.meta("color-scheme", "dark light"),
-        web.Tag.link("canonical", canonical),
-        web.Tag.link("manifest", "/site.webmanifest"),
-        web.Tag { kind: "script", attrs: [], body: THEME_INIT },
-        web.Tag.meta("og:site_name", "bloodrouter"),
-        web.Tag.meta("og:title", title),
-        web.Tag.meta("og:description", desc),
-        web.Tag.meta("og:url", canonical),
-        web.Tag.meta("og:type", "website"),
-        web.Tag.meta("og:image", og_image),
-        web.Tag.meta("og:image:width", "1200"),
-        web.Tag.meta("og:image:height", "380"),
-        web.Tag.meta("twitter:card", "summary_large_image"),
-        web.Tag.meta("twitter:title", title),
-        web.Tag.meta("twitter:description", desc),
-        web.Tag.meta("twitter:image", og_image),
-        web.Tag { kind: "script", attrs: [("type", "application/ld+json")], body: json_ld() },
+    let more: Vec<web.Head.Tag> = [
+        web.Head.Tag.meta("color-scheme", "dark light"),
+        web.Head.Tag.link("manifest", "/site.webmanifest"),
+        web.Head.Tag { kind: "script", attrs: [], body: THEME_INIT },
+        web.Head.Tag.meta("og:site_name", "bloodrouter"),
+        web.Head.Tag.meta("og:title", title),
+        web.Head.Tag.meta("og:description", desc),
+        web.Head.Tag.meta("og:url", canonical),
+        web.Head.Tag.meta("og:type", "website"),
+        web.Head.Tag.meta("og:image", og_image),
+        web.Head.Tag.meta("og:image:width", "1200"),
+        web.Head.Tag.meta("og:image:height", "380"),
+        web.Head.Tag.meta("twitter:card", "summary_large_image"),
+        web.Head.Tag.meta("twitter:title", title),
+        web.Head.Tag.meta("twitter:description", desc),
+        web.Head.Tag.meta("twitter:image", og_image),
+        web.Head.Tag { kind: "script", attrs: [("type", "application/ld+json")], body: json_ld() },
     ]
     move more
 }
@@ -123,7 +124,7 @@ pub fn json_ld() -> str {
     std.json.Value.encode(.Object { keys, values })
 }
 
-pub fn github_mark(mut v: web.View<web.Empty>) {
+pub fn github_mark(mut v: web.View<()>) {
     v.el("svg", decorative: true) { v =>
         v.attr("viewBox", "0 0 16 16")
         v.attr("fill", "currentColor")
@@ -132,7 +133,7 @@ pub fn github_mark(mut v: web.View<web.Empty>) {
 }
 
 /// Sticky header. `with_theme` adds the two theme buttons (Tier 1 DocAttr tap).
-pub fn header(with_theme: bool, logo_url: str, mut v: web.View<web.Empty>) {
+pub fn header(with_theme: bool, logo_url: str, mut v: web.View<()>) {
     v.header(class: "header") { v =>
         v.div(class: "container header__in") { v =>
             v.link("/", class: "wordmark", label: "bloodrouter home") { v =>
@@ -162,7 +163,7 @@ pub fn header(with_theme: bool, logo_url: str, mut v: web.View<web.Empty>) {
 }
 
 /// Two buttons, DocAttr tap with remember: the one for the current theme is hidden by CSS.
-pub fn theme_buttons(mut v: web.View<web.Empty>) {
+pub fn theme_buttons(mut v: web.View<()>) {
     v.el("button", class: "btn btn--icon", label: "Switch to dark theme") { v =>
         v.attr("type", "button")
         v.attr("data-theme-btn", "dark")
@@ -192,7 +193,7 @@ pub fn theme_buttons(mut v: web.View<web.Empty>) {
     }
 }
 
-pub fn footer(mut v: web.View<web.Empty>) {
+pub fn footer(mut v: web.View<()>) {
     v.footer(class: "footer") { v =>
         v.div(class: "container footer__in") { v =>
             v.div(class: "footer__brand") { v =>
@@ -211,14 +212,13 @@ pub fn footer(mut v: web.View<web.Empty>) {
                 v.link(REPO) { v => v.text("GitHub") }
                 v.link("/llms.txt") { v => v.text("llms.txt") }
                 v.link("${REPO}/blob/main/LICENSE") { v => v.text("License") }
-                v.span(class: "footer__ver") { v => v.text("v${VERSION}") }
             }
         }
     }
 }
 
 /// Code block with a copy button (Tier 1 Copy tap).
-pub fn code_block(code: str, mut v: web.View<web.Empty>) {
+pub fn code_block(code: str, mut v: web.View<()>) {
     v.div(class: "code") { v =>
         v.el("button", class: "code__copy", label: "Copy to clipboard") { v =>
             v.attr("type", "button")
@@ -230,26 +230,27 @@ pub fn code_block(code: str, mut v: web.View<web.Empty>) {
 }
 
 /// Tab button. Pair with `panel` using the same `group`/`id`.
-pub fn tab(group: str, id: str, label: str, selected: bool, mut v: web.View<web.Empty>) {
+/// Every tab is a Tab stop (`tabindex=0`): the tap runtime is click-only (1.4 KB, no keydown), so a roving
+/// tabindex would make unselected tabs unreachable by keyboard. Enter on a focused tab fires the click.
+pub fn tab(group: str, id: str, label: str, selected: bool, mut v: web.View<()>) {
     v.el("button", class: "tab", role: "tab", label: label) { v =>
         v.attr("type", "button")
         v.aria(.Selected(selected))
-        v.attr("tabindex", if selected { "0" } else { "-1" })
         v.tap(.Tab { group: group.clone(), panel: id.clone(), selected })
         v.text(label)
     }
 }
 
-pub fn panel(group: str, id: str, selected: bool, mut v: web.View<web.Empty>, body: (mut web.View<web.Empty>) -> ()) {
+pub fn panel(group: str, id: str, selected: bool, mut v: web.View<()>, body: (mut web.View<()>) -> ()) {
+    // No tabindex: every panel holds its own focusable content (Copy button, links), so an extra stop is noise.
     v.div(class: "panel", role: "tabpanel", hidden: !selected) { v =>
         v.attr("data-bw-panel-group", group)
         v.attr("data-bw-panel-id", id)
-        v.attr("tabindex", "0")
         body(mut v)
     }
 }
 
 /// Skip link: first focusable element on every page.
-pub fn skip_link(mut v: web.View<web.Empty>) {
+pub fn skip_link(mut v: web.View<()>) {
     v.link("#main", class: "skip") { v => v.text("Skip to content") }
 }

@@ -1,0 +1,117 @@
+/// Dashboard screenshots for the marketing site. Isolated instance on :20995 (mock upstream, scratch db),
+/// never data/ or the systemd service. Usage (from repo root, after `blood build` of the main binary):
+///   (cd site && blood build shots.main -o ../target/site-shots) && ./target/site-shots
+/// Writes site/public/shot-{providers,usage}-{dark,light}.png. The mock upstream, seed and backdate steps
+/// stay bun (test/ infra), everything else is Blood + CDP (cdp.blood).
+namespace shots
+
+const OUT: str = "/tmp/bloodrouter-site-shots"
+const DB: str = "${OUT}/bloodrouter.db"
+const BASE: str = "http://127.0.0.1:20995"
+const PW: str = "smoke-pass-1"
+const PORT: u16 = 9338u16
+const PROF: str = "${OUT}/chrome-prof"
+
+const BACKDATE: str = "const {Database}=require(\"bun:sqlite\");const d=new Database(process.argv[1]);const rows=d.query(\"SELECT id FROM usage_history\").all();const now=Math.floor(Date.now()/1000);let i=0;for(const r of rows){const day=(i*7)%14;const t=now-day*86400-((i*937)%40000);d.query(\"UPDATE usage_history SET timestamp=? WHERE id=?\").run(t,r.id);i++}console.log(\"backdated\",rows.length,\"rows\")"
+
+fn say(m: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(m) }
+
+/// Fire-and-forget JSON POST (the original `.catch(() => {})`); empty `bearer` sends no Authorization.
+fn post(url: str, move body: str, move bearer: str) needs { http.Client } {
+    let auth: std.Option<str> = if bearer.len() > 0u64 { .Some(bearer) } else { .None }
+    let _ = try { http.Client.post(url, http.ClientBody.Json { data: body }, http.RequestOptions { bearer: auth })? } catch {
+        _ => return,
+    }
+}
+
+/// Fixed 1200x900 frame so the slider does not jump between heights.
+fn shot(mut c: cdp.Cdp, name: str) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, std.tasks.Tasks } fails { http.WsConnError, http.WsError, std.json.Bad, std.NotFound, std.sys.IoError, std.Malformed } {
+    let r = std.json.decode<std.json.Value>(cdp.send(mut c, "Page.captureScreenshot", "{\"format\":\"png\",\"clip\":{\"x\":0,\"y\":0,\"width\":1200,\"height\":900,\"scale\":1}}")?)?
+    let b64 = cdp.field(r, "data").as_str() ?? ""
+    std.sys.Fs.write_atomic("site/public/shot-${name}.png", std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard))?
+    say("wrote site/public/shot-${name}.png")
+}
+
+fn theme(mut c: cdp.Cdp, t: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { http.WsConnError, http.WsError, std.json.Bad, std.NotFound } {
+    let _ = cdp.ev(mut c, "document.documentElement.classList.remove('dark','light');document.documentElement.classList.add('${t}');localStorage.theme='${t}'")?
+    cdp.sleep(150u64)
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.os.Errno, std.NotFound, std.sys.Nonzero, std.json.Bad, http.WsConnError, http.WsError, http.ClientError } {
+    cdp.sh("pkill -f 'test/mock-upstream[.]js'; mkdir -p ${OUT}; rm -rf ${PROF}; rm -f ${DB} ${DB}-wal ${DB}-shm")
+    provide { std.tasks.PoolTasks } {
+        provide { tls.Disabled } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+                provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                    let mock = cdp.spawn("bun", ["test/mock-upstream.js"])?
+                    defer std.sys.IoChild.abort(move mock)
+                    let app = cdp.spawn("sh", ["-c", "PORT=20995 BLOODROUTER_DB=${DB} exec ./target/bloodrouter"])?
+                    defer std.sys.IoChild.abort(move app)
+                    let chrome = cdp.spawn("google-chrome", ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=${PORT}", "--window-size=1200,900", "--user-data-dir=${PROF}", "about:blank"])?
+                    defer std.sys.IoChild.abort(move chrome)
+                    let code = run()?
+                    cdp.sh("rm -rf ${PROF}")
+                    code
+                }
+            }
+        }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, std.sys.Fs, std.tasks.Tasks } fails { std.os.Errno, std.json.Bad, std.NotFound, http.WsConnError, http.WsError, http.ClientError, std.sys.IoError, std.Malformed } {
+    for _ in 0..60 {
+        let up = try { http.Client.get("${BASE}/api/ready")?.status == 200u16 } catch {
+            _ => false,
+        }
+        if up { break }
+        cdp.sleep(100u64)
+    }
+    post("${BASE}/api/setup", "{\"password\":\"${PW}\"}", "")
+    cdp.sh("bun test/seed.ts ${DB}")
+    for i in 0..14 {
+        post("${BASE}/v1/chat/completions", "{\"model\":\"${if i % 3u64 == 0u64 { "mock-slow" } else { "mock-1" }}\",\"messages\":[{\"role\":\"user\",\"content\":\"hi ${i}\"}]}", "br-test123")
+        post("${BASE}/v1/messages", "{\"model\":\"mock-claude\",\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"hey ${i}\"}]}", "br-test123")
+    }
+    // Spread the usage rows over the past two weeks so the per-day charts read like a real install.
+    cdp.sh("bun -e '${BACKDATE}' ${DB}")
+    say("instance up, seeded, traffic sent")
+    let c = cdp.open(PORT)?
+    defer cdp.close(move c)
+    let _ = cdp.send(mut c, "Page.enable", "{}")?
+    let _ = cdp.send(mut c, "Runtime.enable", "{}")?
+    let _ = cdp.send(mut c, "Emulation.setDeviceMetricsOverride", "{\"width\":1200,\"height\":900,\"deviceScaleFactor\":1,\"mobile\":false}")?
+    cdp.go(mut c, "${BASE}/", 0u64)?
+    for _ in 0..50 {
+        if cdp.ev(mut c, "document.querySelector('#loginbox input[name=password]')?1:0")? == "1" { break }
+        cdp.sleep(100u64)
+    }
+    let _ = cdp.ev(mut c, "(()=>{const i=document.querySelector('input[name=password]');i.value='${PW}';document.querySelector('#loginbox form').requestSubmit();})()")?
+    cdp.sleep(900u64)
+    say("logged in")
+    // The Providers table alone is half a frame, so the Add provider form is open underneath it.
+    let _ = cdp.ev(mut c, "location.hash='#/providers'")?
+    theme(mut c, "dark")?
+    cdp.sleep(500u64)
+    let _ = cdp.ev(mut c, "document.querySelector('[data-toggle=provider]').click()")?
+    cdp.sleep(400u64)
+    let _ = cdp.ev(mut c, "scrollTo(0,0)")?
+    cdp.sleep(200u64)
+    shot(mut c, "providers-dark")?
+    let _ = cdp.ev(mut c, "location.hash='#/usage'")?
+    theme(mut c, "light")?
+    cdp.sleep(700u64)
+    shot(mut c, "usage-light")?
+    let _ = cdp.ev(mut c, "location.hash='#/providers'")?
+    theme(mut c, "light")?
+    cdp.sleep(500u64)
+    let _ = cdp.ev(mut c, "document.querySelector('[data-toggle=provider]').click()")?
+    cdp.sleep(400u64)
+    let _ = cdp.ev(mut c, "scrollTo(0,0)")?
+    cdp.sleep(200u64)
+    shot(mut c, "providers-light")?
+    let _ = cdp.ev(mut c, "location.hash='#/usage'")?
+    theme(mut c, "dark")?
+    cdp.sleep(700u64)
+    shot(mut c, "usage-dark")?
+    0u8
+}

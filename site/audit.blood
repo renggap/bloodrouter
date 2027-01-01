@@ -1,0 +1,270 @@
+/// UI audit (ui-audit checklists) on the built site: contrast, tap targets, headings, focus, lang, alt, reduced motion,
+/// overflow, touch nav. Usage (from repo root, after scripts/site.sh build):
+///   (cd site && blood build audit.main -o ../target/site-audit) && ./target/site-audit target/site-dist
+/// Prints ok/FAIL per check and exits 1 on any FAIL. Serves <dist> with target/site-serve on :9341, chrome on :9342.
+namespace audit
+
+struct Rep { pass: u32, fail: u32 }
+
+fn ok(mut r: Rep, c: bool, m: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${if c { "ok   " } else { "FAIL " }}${m}")
+    if c { r.pass = r.pass + 1u32 } else { r.fail = r.fail + 1u32 }
+}
+
+fn num(v: std.json.Value) -> str { std.json.encode<std.json.Value>(v) }
+
+fn first_word(s: str) -> str {
+    let i = s.find(" ") ?? s.len()
+    s[0u64..i].clone()
+}
+
+/// In-page helpers (contrast math per WCAG 2.x, effective bg walk for transparency), one statement per line.
+const HELPERS: str = std.text.join([
+"window.__lum = c => { const [r, g, b] = c.map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };",
+"window.__ratio = (a, b) => { const [l1, l2] = [__lum(a), __lum(b)].sort((x, y) => y - x); return (l1 + 0.05) / (l2 + 0.05); };",
+"window.__parse = s => { const m = s.match(/rgba?\\(([^)]+)\\)/); if (!m) return null; const p = m[1].split(/[ ,\\/]+/).filter(Boolean).map(Number); return { rgb: [p[0], p[1], p[2]], a: p.length > 3 ? p[3] : 1 }; };",
+"window.__effBg = el => { let e = el; while (e && e !== document.documentElement) { const p = __parse(getComputedStyle(e).backgroundColor); if (p && p.a > 0.99) return p.rgb; if (p && p.a > 0) { const behind = __effBg(e.parentElement); if (behind) return p.rgb.map((c, i) => c * p.a + behind[i] * (1 - p.a)); } e = e.parentElement; } return [17, 24, 39]; };",
+"window.__bad = (root, min) => { const out = []; for (const el of (root || document.body).querySelectorAll('*')) { if (el.closest('[hidden]') || el.closest('.skip') || el.closest('[data-theme-btn]')) continue; const r = el.getBoundingClientRect(); if (!r.width || !r.height) continue; const cs = getComputedStyle(el); if (cs.visibility === 'hidden' || cs.display === 'none') continue; const hasText = [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()); if (!hasText) continue; const fg = __parse(cs.color); if (!fg || fg.a < 1) continue; const ratio = __ratio(fg.rgb, __effBg(el)); if (ratio < min) out.push({ tag: el.tagName.toLowerCase(), cls: el.className?.baseVal ?? el.className ?? '', text: el.textContent.trim().slice(0, 30), ratio: +ratio.toFixed(2), color: cs.color }); } return out; };",
+"window.__targets = () => [...document.querySelectorAll('a[href], button, summary, [role=tab], input')].filter(e => { const r = e.getBoundingClientRect(); return r.width && r.height && !e.closest('[hidden]') && getComputedStyle(e).display !== 'none'; }).map(e => { const r = e.getBoundingClientRect(); return { tag: e.tagName.toLowerCase(), cls: (e.className?.baseVal ?? e.className ?? '').toString().slice(0, 30), w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10, text: (e.textContent || e.getAttribute('aria-label') || '').trim().slice(0, 24) }; }).filter(t => t.w < 44 || t.h < 44).map(t => ({ ...t, area: +(t.w * t.h).toFixed(0) }));",
+"window.__hasReducedMotion = () => { const walk = rules => [...rules].some(r => r.conditionText?.includes('prefers-reduced-motion') || (r.cssRules ? walk(r.cssRules) : false)); return [...document.styleSheets].some(s => { try { return walk(s.cssRules) } catch { return false } }); };",
+"1"], "\n")
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno, std.NotFound, std.sys.Nonzero, std.json.Bad, http.WsConnError, http.WsError, http.ClientError } {
+    let args = std.os.args()
+    let dist = if args.len() > 0u64 { args[0].clone() } else { "target/site-dist".clone() }
+    let port: u16 = 9341u16
+    let base = "http://127.0.0.1:${port}"
+    let cdp_port: u16 = 9342u16
+    let prof = "/tmp/bloodrouter-site-audit-prof"
+    provide { std.tasks.PoolTasks } {
+        provide { tls.Disabled } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+                provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                    cdp.sh("rm -rf ${prof}")
+                    let srv = cdp.spawn("./target/site-serve", [dist.clone(), "${port}"])?
+                    defer std.sys.IoChild.abort(move srv)
+                    let chrome = cdp.spawn("google-chrome", ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=${cdp_port}", "--window-size=1280,900", "--user-data-dir=${prof}", "about:blank"])?
+                    defer std.sys.IoChild.abort(move chrome)
+                    let r = run(base, cdp_port)?
+                    cdp.sh("rm -rf ${prof}")
+                    std.sys.Stdio.eprintln("\n${r.pass} passed, ${r.fail} failed")
+                    if r.fail > 0u32 { 1u8 } else { 0u8 }
+                }
+            }
+        }
+    }
+}
+
+const PAGES: Vec<str> = ["/", "/docs/", "/changelog/", "/404.html"]
+const THEMES: Vec<str> = ["dark", "light"]
+
+fn run(base: str, cdp_port: u16) -> Rep needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, http.Client, std.tasks.Tasks } fails { std.os.Errno, std.json.Bad, std.NotFound, http.WsConnError, http.WsError } {
+    let c = cdp.open(cdp_port)?
+    defer cdp.close(move c)
+    let r = Rep { pass: 0u32, fail: 0u32 }
+    let _ = cdp.send(mut c, "Page.enable", "{}")?
+    let _ = cdp.send(mut c, "Runtime.enable", "{}")?
+    let _ = cdp.send(mut c, "Emulation.setDeviceMetricsOverride", "{\"width\":1280,\"height\":900,\"deviceScaleFactor\":1,\"mobile\":false}")?
+    // A. Per page, per theme: contrast (text >= 4.5, large text >= 3), tap targets, overflow, reduced-motion
+    for pi in 0..PAGES.len() {
+        for ti in 0..THEMES.len() {
+            let p = PAGES[pi].clone()
+            let theme = THEMES[ti].clone()
+            cdp.go(mut c, "${base}${p}", 150u64)?
+            let _ = cdp.ev(mut c, "localStorage.setItem('bw:data-theme', '${theme}'); document.documentElement.setAttribute('data-theme', '${theme}')")?
+            cdp.sleep(150u64)
+            let _ = cdp.ev(mut c, HELPERS)?
+            let tag = "${p} [${theme}]"
+            let small = cdp.jlist(cdp.ev(mut c, "JSON.stringify(__bad(document.body, 4.5))")?)?
+            let large = cdp.jlist(cdp.ev(mut c, "JSON.stringify(__bad(document.body, 3))")?)?
+            // large-text failures that are not already in the 4.5 list
+            let large_only = 0u64
+            for i in 0..large.len() {
+                let x = large.at(i)?
+                let dup = in_list(small, x)?
+                if !dup { large_only = large_only + 1u64 }
+            }
+            ok(mut r, small.len() == 0u64, "${tag} text contrast >= 4.5 (${small.len()} bad${if small.len() > 0u64 { ": " } else { "" }}${bad_list(small, "ratio")?})")
+            ok(mut r, large_only == 0u64, "${tag} large text contrast >= 3")
+            let t = cdp.jlist(cdp.ev(mut c, "JSON.stringify(__targets())")?)?
+            // WCAG 2.2 AA target size (24px) is the hard floor; 44px is the checklist. Report both.
+            let under = undersized_list(t)?
+            ok(mut r, under.len() == 0u64, "${tag} every target >= 24px (${under.len()} bad${if under.len() > 0u64 { ": " } else { "" }}${targets(under)?})")
+            if t.len() > 0u64 { std.sys.Stdio.eprintln("     ${tag} targets under 44px (checklist, not a fail): ${targets(t)?}") }
+            let ov = cdp.jlist(cdp.ev(mut c, "JSON.stringify([...document.querySelectorAll('body *')].filter(e => { const r = e.getBoundingClientRect(); return r.right > document.documentElement.clientWidth + 1 && !e.closest('.diagram-wrap, pre, .code, .proof__frame') && getComputedStyle(e).position !== 'absolute'; }).slice(0, 5).map(e => e.tagName.toLowerCase() + '.' + (e.className?.baseVal ?? e.className ?? '').toString().split(' ')[0] + ' r=' + Math.round(e.getBoundingClientRect().right)))")?)?
+            let sw = cdp.ev(mut c, "document.documentElement.scrollWidth")?
+            let cw = cdp.ev(mut c, "document.documentElement.clientWidth")?
+            ok(mut r, as_u(sw) <= as_u(cw) && ov.len() == 0u64, "${tag} no horizontal overflow${if ov.len() > 0u64 { " " } else { "" }}${strings(ov)?}")
+            ok(mut r, cdp.ev(mut c, "__hasReducedMotion()")? == "true", "${tag} reduced-motion media rule present")
+        }
+    }
+    // B. Semantics, once (theme-independent)
+    for pi in 0..PAGES.len() {
+        let p = PAGES[pi].clone()
+        cdp.go(mut c, "${base}${p}", 150u64)?
+        let _ = cdp.ev(mut c, HELPERS)?
+        let lang = std.json.decode<std.json.Value>(cdp.ev(mut c, "document.documentElement.lang")?)?.as_str() ?? ""
+        ok(mut r, lang.len() > 0u64, "${p} html[lang] (${lang})")
+        let hs = cdp.jlist(cdp.ev(mut c, "JSON.stringify([...document.querySelectorAll('h1,h2,h3,h4')].map(e => +e.tagName[1]))")?)?
+        ok(mut r, heading_order(hs)?, "${p} heading order (${ints(hs)?})")
+        ok(mut r, cdp.ev(mut c, "[...document.images].filter(i => i.getAttribute('alt') === null).length")? == "0" && cdp.ev(mut c, "[...document.images].filter(i => i.alt && !i.alt.trim()).length")? == "0", "${p} every img has an alt")
+        ok(mut r, cdp.ev(mut c, "[...document.querySelectorAll('svg')].filter(s => !s.getAttribute('aria-hidden') && s.getAttribute('role') !== 'img' && !s.getAttribute('aria-label') && s.closest('button, a') === null).length")? == "0", "${p} decorative svgs hidden or labelled")
+        ok(mut r, cdp.ev(mut c, "[...document.querySelectorAll('a[target=_blank]')].length")? == "0" || cdp.ev(mut c, "[...document.querySelectorAll('a[target=_blank]')].every(a => /tab|window/i.test(a.textContent + a.getAttribute('aria-label')))")? == "true", "${p} external links warn when new tab")
+        ok(mut r, cdp.ev(mut c, "[...document.querySelectorAll('details')].filter(d => !d.querySelector('summary')).length")? == "0", "${p} every details has a summary")
+        ok(mut r, cdp.ev(mut c, "(document.querySelector('main') ? 1 : 0) + (document.querySelector('header') ? 1 : 0) + (document.querySelector('footer') ? 1 : 0)")? == "3" && cdp.ev(mut c, "document.querySelectorAll('main').length")? == "1", "${p} one header, main, footer")
+        let dups = cdp.jlist(cdp.ev(mut c, "JSON.stringify(()=>{ const a = [...document.querySelectorAll('[id]')].map(e => e.id); return a.filter((v, i) => a.indexOf(v) !== i); })")?)?
+        ok(mut r, dups.len() == 0u64, "${p} no duplicate ids${if dups.len() > 0u64 { ": " } else { "" }}${strings(dups)?}")
+    }
+    // C. Keyboard: tab through the first 12 stops on / and confirm visible focus ring on each
+    cdp.go(mut c, "${base}/", 100u64)?
+    let _ = cdp.ev(mut c, "document.activeElement?.blur()")?
+    let stops = ""
+    let rings_ok = true
+    for _ in 0..12 {
+        tab(mut c)?
+        let s = cdp.ev(mut c, "(()=>{ const a = document.activeElement; if (!a || a === document.body) return { n: 'body' }; const cs = getComputedStyle(a); return { n: a.tagName.toLowerCase() + (a.className ? '.' + a.className.toString().split(' ')[0] : ''), outline: cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) > 0, left: Math.round(a.getBoundingClientRect().left), inView: a.getBoundingClientRect().top >= 0 && a.getBoundingClientRect().bottom <= innerHeight }; })()")?
+        let sv = std.json.decode<std.json.Value>(s)?
+        let n = cdp.field(sv, "n").as_str() ?? ""
+        let ring = cdp.field(sv, "outline").as_bool() ?? false
+        stops = "${stops}${if stops.len() > 0u64 { " > " } else { "" }}${n}${if ring { "" } else { "(NO RING)" }}"
+        if !ring { rings_ok = false }
+    }
+    ok(mut r, rings_ok, "/ first 12 tab stops have a focus ring: ${stops}")
+    ok(mut r, stops.starts_with("a.skip"), "/ first tab stop is the skip link (${first_word_sep(stops)})")
+    // D. Mobile: 390px wide, nav reachable, no overflow, hero readable, targets >= 24
+    let _ = cdp.send(mut c, "Emulation.setDeviceMetricsOverride", "{\"width\":390,\"height\":844,\"deviceScaleFactor\":2,\"mobile\":true}")?
+    for pi in 0..2 {
+        let p = PAGES[pi].clone()
+        cdp.go(mut c, "${base}${p}", 150u64)?
+        let _ = cdp.ev(mut c, HELPERS)?
+        let sw = cdp.ev(mut c, "document.documentElement.scrollWidth")?
+        ok(mut r, as_u(sw) <= 390u64, "${p} 390px no horizontal overflow (scrollWidth ${sw})")
+        let nav = cdp.jlist(cdp.ev(mut c, "JSON.stringify([...document.querySelectorAll('.nav a')].filter(a => a.getBoundingClientRect().width > 0).map(a => a.textContent.trim()))")?)?
+        std.sys.Stdio.eprintln("     390px nav links visible: ${strings(nav)?}")
+        ok(mut r, has_str(nav, "Docs")? && has_str(nav, "Changelog")?, "${p} 390px Docs and Changelog reachable from the header")
+        let t = cdp.jlist(cdp.ev(mut c, "JSON.stringify(__targets())")?)?
+        let tb = undersized_list(t)?
+        ok(mut r, tb.len() == 0u64, "${p} 390px targets >= 24px (${tb.len()} bad${if tb.len() > 0u64 { ": " } else { "" }}${targets(tb)?})")
+    }
+    let _ = cdp.send(mut c, "Emulation.setEmulatedMedia", "{\"features\":[{\"name\":\"prefers-reduced-motion\",\"value\":\"reduce\"}]}")?
+    cdp.go(mut c, "${base}/", 100u64)?
+    ok(mut r, cdp.ev(mut c, "getComputedStyle(document.documentElement).scrollBehavior")? == js("auto"), "reduced motion: scroll-behavior auto")
+    let _ = cdp.send(mut c, "Emulation.setEmulatedMedia", "{\"features\":[]}")?
+    // E. Zoom 200% at 1280 = 640 css px: text readable, no clipped CTA
+    let _ = cdp.send(mut c, "Emulation.setDeviceMetricsOverride", "{\"width\":640,\"height\":640,\"deviceScaleFactor\":1,\"mobile\":false}")?
+    cdp.go(mut c, "${base}/", 100u64)?
+    ok(mut r, as_u(cdp.ev(mut c, "document.documentElement.scrollWidth")?) <= 640u64, "/ 640px (200% zoom) no horizontal overflow")
+    ok(mut r, cdp.ev(mut c, "(()=>{ const b = document.querySelector('.btn--primary'); const r = b.getBoundingClientRect(); return r.right <= 640 && r.height >= 24 })()")? == "true", "/ 640px primary CTA visible")
+    r
+}
+
+fn tab(mut c: cdp.Cdp) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } fails { http.WsConnError, http.WsError, std.json.Bad, std.NotFound } {
+    let _ = cdp.send(mut c, "Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":\"Tab\",\"code\":\"Tab\",\"windowsVirtualKeyCode\":9}")?
+    let _ = cdp.send(mut c, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":\"Tab\",\"code\":\"Tab\",\"windowsVirtualKeyCode\":9}")?
+    cdp.sleep(40u64)
+}
+
+fn js(s: str) -> str { std.json.encode<str>(s) }
+
+/// `ev` of a numeric expression, as an integer (0 when not a number).
+fn as_u(s: str) -> u64 {
+    try { std.json.decode<std.json.Value>(s)?.as_u64() ?? 0u64 } catch {
+        _ => 0u64,
+    }
+}
+
+/// `"<tag>.<cls> \"<text>\" <w>x<h>"` per item, `|`-separated (the target reports).
+fn targets(v: std.json.Value) -> str fails { std.json.Bad, std.NotFound } {
+    let out = ""
+    for i in 0..v.len() {
+        let it = v.at(i)?
+        if i > 0u64 { out = "${out} | " }
+        out = "${out}${cdp.field(it, "tag").as_str() ?? ""}.${first_word(cdp.field(it, "cls").as_str() ?? "")} \"${cdp.field(it, "text").as_str() ?? ""}\" ${num(cdp.field(it, "w"))}x${num(cdp.field(it, "h"))}"
+    }
+    out
+}
+
+/// `__bad` entries with their ratio and color, `|`-separated.
+fn bad_list(v: std.json.Value, k: str) -> str fails { std.json.Bad, std.NotFound } {
+    let out = ""
+    for i in 0..v.len() {
+        let it = v.at(i)?
+        if i > 0u64 { out = "${out} | " }
+        out = "${out}${cdp.field(it, "tag").as_str() ?? ""}.${first_word(cdp.field(it, "cls").as_str() ?? "")} \"${cdp.field(it, "text").as_str() ?? ""}\" ${num(cdp.field(it, k))} ${cdp.field(it, "color").as_str() ?? ""}"
+    }
+    out
+}
+
+/// items of a `__targets()` list with w or h below 24
+fn undersized_list(v: std.json.Value) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    let idx: Vec<std.json.Value> = []
+    for i in 0..v.len() {
+        let it = v.at(i)?
+        if (cdp.field(it, "w").as_f64() ?? 0.0) < 24.0 || (cdp.field(it, "h").as_f64() ?? 0.0) < 24.0 { idx.push(it) }
+    }
+    std.json.decode<std.json.Value>(std.json.encode<Vec<std.json.Value>>(idx))?
+}
+
+/// whether an item with the same text and cls as `x` is in `v`
+fn in_list(v: std.json.Value, x: std.json.Value) -> bool fails { std.json.Bad, std.NotFound } {
+    for i in 0..v.len() {
+        let it = v.at(i)?
+        if cdp.field(it, "text").as_str() == cdp.field(x, "text").as_str() && cdp.field(it, "cls").as_str() == cdp.field(x, "cls").as_str() { return true }
+    }
+    false
+}
+
+fn has_str(v: std.json.Value, s: str) -> bool fails { std.json.Bad, std.NotFound } {
+    for i in 0..v.len() {
+        if (v.at(i)?.as_str() ?? "") == s { return true }
+    }
+    false
+}
+
+/// a JSON list of strings as ", "-joined text
+fn strings(v: std.json.Value) -> str fails { std.json.Bad, std.NotFound } {
+    let out = ""
+    for i in 0..v.len() {
+        if i > 0u64 { out = "${out}, " }
+        out = "${out}${v.at(i)?.as_str() ?? ""}"
+    }
+    out
+}
+
+fn ints(v: std.json.Value) -> str fails { std.json.Bad, std.NotFound } {
+    let out = ""
+    for i in 0..v.len() {
+        if i > 0u64 { out = "${out}>" }
+        out = "${out}${v.at(i)?.as_i64() ?? 0i64}"
+    }
+    out
+}
+
+/// hs[0] == 1 and no level skips more than one
+fn heading_order(hs: std.json.Value) -> bool fails { std.json.Bad, std.NotFound } {
+    if hs.len() == 0u64 { return false }
+    if (hs.at(0u64)?.as_i64() ?? 0i64) != 1i64 { return false }
+    for i in 1..hs.len() {
+        let l = hs.at(i)?.as_i64() ?? 0i64
+        let prev = hs.at(i - 1u64)?.as_i64() ?? 0i64
+        if l > prev + 1i64 { return false }
+    }
+    true
+}
+
+fn first_word_sep(s: str) -> str {
+    let i = s.find(" > ") ?? s.len()
+    s[0u64..i].clone()
+}
+
+test "audit: heading_order starts at h1 and never skips a level" {
+    assert heading_order(std.json.decode<std.json.Value>("[1,2,3,2]")?)?
+    assert !heading_order(std.json.decode<std.json.Value>("[2,1]")?)?
+    assert !heading_order(std.json.decode<std.json.Value>("[1,3]")?)?
+    assert !heading_order(std.json.decode<std.json.Value>("[]")?)?
+}
+test "audit: heading order report and first class word" {
+    assert ints(std.json.decode<std.json.Value>("[1,2,2]")?)? == "1>2>2"
+    assert first_word("btn btn--primary") == "btn"
+    assert first_word("") == ""
+}

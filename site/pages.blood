@@ -1,7 +1,7 @@
 /// Home page: hero, install, proof, diagram, features, clients, footprint, FAQ, final CTA.
 namespace site
 
-priv fn trust_row(mut v: web.View<web.Empty>) {
+priv fn trust_row(mut v: web.View<()>) {
     v.div(class: "trust", label: "At a glance") { v =>
         let items = trust_items()
         for i in 0..items.len() {
@@ -11,9 +11,9 @@ priv fn trust_row(mut v: web.View<web.Empty>) {
 }
 
 /// Inline SVG: client -> bloodrouter -> providers. Labels only, no JS.
-priv fn diagram(mut v: web.View<web.Empty>) {
+priv fn diagram(mut v: web.View<()>) {
     v.el("svg", class: "diagram", role: "img", label: "Clients send OpenAI or Anthropic requests to bloodrouter, which routes by model to one of several providers, with a circuit breaker in between") { v =>
-        v.attr("viewBox", "0 0 960 300")
+        v.attr("viewBox", "0 0 960 320")
         v.el("defs") { v =>
             v.el("marker") { v =>
                 v.attr("id", "arr")
@@ -42,39 +42,39 @@ priv fn diagram(mut v: web.View<web.Empty>) {
         v.el("path") { v => v.attr("d", "M200 95 H330"); v.attr("stroke", "var(--acc)"); v.attr("stroke-width", "2"); v.attr("marker-end", "url(#arr)"); v.attr("fill", "none") }
         v.el("path") { v => v.attr("d", "M200 205 C260 205 270 150 330 150"); v.attr("stroke", "var(--acc)"); v.attr("stroke-width", "2"); v.attr("marker-end", "url(#arr)"); v.attr("fill", "none") }
         // bloodrouter box
-        v.el("rect") { v => v.attr("x", "340"); v.attr("y", "60"); v.attr("width", "280"); v.attr("height", "180"); v.attr("rx", "14"); v.attr("fill", "var(--panel-2)"); v.attr("stroke", "var(--acc)"); v.attr("stroke-width", "1.5") }
-        v.el("circle") { v => v.attr("cx", "372"); v.attr("cy", "90"); v.attr("r", "12"); v.attr("fill", "var(--drop)") }
-        v.el("text") { v => v.attr("x", "394"); v.attr("y", "95"); v.attr("fill", "var(--fg)"); v.attr("font-size", "15"); v.attr("font-weight", "700"); v.text("bloodrouter") }
-        v.el("text") { v => v.attr("x", "360"); v.attr("y", "128"); v.attr("fill", "var(--fg)"); v.attr("font-size", "13"); v.text("route by model, cross-dialect") }
-        v.el("text") { v => v.attr("x", "360"); v.attr("y", "152"); v.attr("fill", "var(--fg)"); v.attr("font-size", "13"); v.text("combos: fallback / round-robin / weighted") }
-        v.el("text") { v => v.attr("x", "360"); v.attr("y", "176"); v.attr("fill", "var(--fg)"); v.attr("font-size", "13"); v.text("circuit breaker, plugins, usage log") }
-        v.el("text") { v => v.attr("x", "360"); v.attr("y", "210"); v.attr("fill", "var(--muted)"); v.attr("font-size", "12"); v.attr("class", "mono"); v.text("Authorization: Bearer br-...") }
+        v.el("rect") { v => v.attr("x", "340"); v.attr("y", "50"); v.attr("width", "280"); v.attr("height", "220"); v.attr("rx", "14"); v.attr("fill", "var(--panel-2)"); v.attr("stroke", "var(--acc)"); v.attr("stroke-width", "1.5") }
+        v.el("circle") { v => v.attr("cx", "372"); v.attr("cy", "80"); v.attr("r", "12"); v.attr("fill", "var(--drop)") }
+        v.el("text") { v => v.attr("x", "394"); v.attr("y", "85"); v.attr("fill", "var(--fg)"); v.attr("font-size", "15"); v.attr("font-weight", "700"); v.text("bloodrouter") }
+        v.el("text") { v => v.attr("x", "360"); v.attr("y", "122"); v.attr("fill", "var(--fg)"); v.attr("font-size", "13"); v.text("route by model, cross-dialect") }
+        v.el("text") { v => v.attr("x", "360"); v.attr("y", "150"); v.attr("fill", "var(--fg)"); v.attr("font-size", "13"); v.text("combos: fallback / round-robin / weighted") }
+        v.el("text") { v => v.attr("x", "360"); v.attr("y", "178"); v.attr("fill", "var(--fg)"); v.attr("font-size", "13"); v.text("circuit breaker, plugins, usage log") }
+        v.el("text") { v => v.attr("x", "360"); v.attr("y", "220"); v.attr("fill", "var(--muted)"); v.attr("font-size", "12"); v.attr("class", "mono"); v.text("Authorization: Bearer br-...") }
         // Arrows out
-        v.el("path") { v => v.attr("d", "M620 110 H740"); v.attr("stroke", "var(--acc)"); v.attr("stroke-width", "2"); v.attr("marker-end", "url(#arr)"); v.attr("fill", "none") }
-        v.el("path") { v => v.attr("d", "M620 150 H740"); v.attr("stroke", "var(--acc)"); v.attr("stroke-width", "2"); v.attr("marker-end", "url(#arr)"); v.attr("fill", "none") }
-        v.el("path") { v => v.attr("d", "M620 190 C680 190 690 230 740 230"); v.attr("stroke", "var(--acc)"); v.attr("stroke-width", "2"); v.attr("marker-end", "url(#arr)"); v.attr("fill", "none"); v.attr("stroke-dasharray", "5 4") }
+        v.el("path") { v => v.attr("d", "M620 98 H740"); v.attr("stroke", "var(--acc)"); v.attr("stroke-width", "2"); v.attr("marker-end", "url(#arr)"); v.attr("fill", "none") }
+        v.el("path") { v => v.attr("d", "M620 178 H740"); v.attr("stroke", "var(--acc)"); v.attr("stroke-width", "2"); v.attr("marker-end", "url(#arr)"); v.attr("fill", "none") }
+        v.el("path") { v => v.attr("d", "M620 230 C680 230 690 258 740 258"); v.attr("stroke", "var(--acc)"); v.attr("stroke-width", "2"); v.attr("marker-end", "url(#arr)"); v.attr("fill", "none"); v.attr("stroke-dasharray", "5 4") }
         // Providers
         v.el("g") { v =>
-            v.el("rect") { v => v.attr("x", "750"); v.attr("y", "80"); v.attr("width", "190"); v.attr("height", "56"); v.attr("rx", "10"); v.attr("fill", "var(--panel)"); v.attr("stroke", "var(--line-2)") }
-            v.el("text") { v => v.attr("x", "770"); v.attr("y", "103"); v.attr("fill", "var(--fg)"); v.attr("font-size", "13"); v.attr("font-weight", "600"); v.text("openai dialect") }
-            v.el("text") { v => v.attr("x", "770"); v.attr("y", "122"); v.attr("fill", "var(--muted)"); v.attr("font-size", "11.5"); v.attr("class", "mono"); v.text("base_url + bearer") }
+            v.el("rect") { v => v.attr("x", "750"); v.attr("y", "70"); v.attr("width", "190"); v.attr("height", "56"); v.attr("rx", "10"); v.attr("fill", "var(--panel)"); v.attr("stroke", "var(--line-2)") }
+            v.el("text") { v => v.attr("x", "770"); v.attr("y", "93"); v.attr("fill", "var(--fg)"); v.attr("font-size", "13"); v.attr("font-weight", "600"); v.text("openai dialect") }
+            v.el("text") { v => v.attr("x", "770"); v.attr("y", "112"); v.attr("fill", "var(--muted)"); v.attr("font-size", "11.5"); v.attr("class", "mono"); v.text("base_url + bearer") }
             v.el("rect") { v => v.attr("x", "750"); v.attr("y", "150"); v.attr("width", "190"); v.attr("height", "56"); v.attr("rx", "10"); v.attr("fill", "var(--panel)"); v.attr("stroke", "var(--line-2)") }
             v.el("text") { v => v.attr("x", "770"); v.attr("y", "173"); v.attr("fill", "var(--fg)"); v.attr("font-size", "13"); v.attr("font-weight", "600"); v.text("anthropic dialect") }
             v.el("text") { v => v.attr("x", "770"); v.attr("y", "192"); v.attr("fill", "var(--muted)"); v.attr("font-size", "11.5"); v.attr("class", "mono"); v.text("base_url + x-api-key") }
-            v.el("rect") { v => v.attr("x", "750"); v.attr("y", "205"); v.attr("width", "190"); v.attr("height", "56"); v.attr("rx", "10"); v.attr("fill", "var(--panel)"); v.attr("stroke", "var(--line-2)"); v.attr("stroke-dasharray", "4 3") }
-            v.el("text") { v => v.attr("x", "770"); v.attr("y", "228"); v.attr("fill", "var(--fg)"); v.attr("font-size", "13"); v.attr("font-weight", "600"); v.text("your own endpoint") }
-            v.el("text") { v => v.attr("x", "770"); v.attr("y", "247"); v.attr("fill", "var(--muted)"); v.attr("font-size", "11.5"); v.attr("class", "mono"); v.text("vLLM, Ollama, proxy...") }
+            v.el("rect") { v => v.attr("x", "750"); v.attr("y", "230"); v.attr("width", "190"); v.attr("height", "56"); v.attr("rx", "10"); v.attr("fill", "var(--panel)"); v.attr("stroke", "var(--line-2)"); v.attr("stroke-dasharray", "4 3") }
+            v.el("text") { v => v.attr("x", "770"); v.attr("y", "253"); v.attr("fill", "var(--fg)"); v.attr("font-size", "13"); v.attr("font-weight", "600"); v.text("your own endpoint") }
+            v.el("text") { v => v.attr("x", "770"); v.attr("y", "272"); v.attr("fill", "var(--muted)"); v.attr("font-size", "11.5"); v.attr("class", "mono"); v.text("vLLM, Ollama, proxy...") }
         }
     }
 }
 
 /// Install section: tabs (one line / manual) + three "then" steps.
-priv fn install_section(mut v: web.View<web.Empty>) {
+priv fn install_section(mut v: web.View<()>) {
     v.section(class: "section", id: "install") { v =>
         v.div(class: "container") { v =>
             v.div(class: "section__head") { v =>
                 v.h2 { v => v.text("Running in one line") }
-                v.p { v => v.text("Linux x86_64 with systemd. Prebuilt binary, SHA-256 verified, no toolchain, no container.") }
+                v.p { v => v.text("Linux x86_64, systemd. One command, verified binary, no toolchain.") }
             }
             v.div(class: "tabs", role: "tablist", label: "Install method") { v =>
                 tab("install", "systemd", "One line (systemd)", true, mut v)
@@ -83,9 +83,7 @@ priv fn install_section(mut v: web.View<web.Empty>) {
             panel("install", "systemd", true, mut v) { mut v =>
                 code_block(INSTALL_CMD, mut v)
                 v.p { v =>
-                    v.text("Installs to /usr/local/bin, writes a systemd unit, starts it and prints the dashboard URL. Pin a version with ")
-                    v.el("code", class: "inline-code") { v => v.text("VERSION=v${VERSION}") }
-                    v.text(". Upgrading is the same command again; data is kept.")
+                    v.text("Installs the binary, writes the systemd unit, starts it, prints the dashboard URL. Same command to upgrade; data is kept.")
                 }
             }
             panel("install", "manual", false, mut v) { mut v =>
@@ -113,36 +111,65 @@ priv fn install_section(mut v: web.View<web.Empty>) {
             v.p { v =>
                 v.text("Not sure yet? ")
                 v.link("/docs/") { v => v.text("Read the docs") }
-                v.text(", or look at the dashboard below.")
             }
-            // proof shots live here, right after install: show, don't tell
-            v.div(class: "proof") { v =>
-                v.el("figure", class: "shot") { v =>
-                    v.el("img") { v =>
-                        v.attr("src", "/shot-providers-dark.png")
-                        v.attr("alt", "bloodrouter dashboard, Providers page, dark theme, with three providers and their status dots")
-                        v.attr("width", "1200")
-                        v.attr("height", "900")
-                        v.attr("loading", "lazy")
-                        v.attr("decoding", "async")
+            // proof shots: a 2x2 gallery, every shot the same frame
+            v.div(class: "proof", role: "region", label: "Dashboard screenshots") { v =>
+                v.div(class: "proof__grid") { v =>
+                    v.el("figure", class: "shot") { v =>
+                        v.el("img") { v =>
+                            v.attr("src", "/shot-providers-dark.png")
+                            v.attr("alt", "bloodrouter dashboard, Providers page, dark theme, with three providers and their status dots")
+                            v.attr("width", "1200")
+                            v.attr("height", "900")
+                            v.attr("loading", "eager")
+                            v.attr("decoding", "async")
+                        }
+                        v.el("figcaption") { v =>
+                            v.el("b") { v => v.text("Providers") }
+                            v.span { v => v.text("dark theme, dev instance with mock data") }
+                        }
                     }
-                    v.el("figcaption") { v =>
-                        v.span { v => v.el("b") { v => v.text("Providers") } }
-                        v.span { v => v.text("dark theme, dev instance with mock data") }
+                    v.el("figure", class: "shot") { v =>
+                        v.el("img") { v =>
+                            v.attr("src", "/shot-usage-light.png")
+                            v.attr("alt", "bloodrouter dashboard, Usage page, light theme, with KPI tiles and a stacked bar chart of tokens per day")
+                            v.attr("width", "1200")
+                            v.attr("height", "900")
+                            v.attr("loading", "lazy")
+                            v.attr("decoding", "async")
+                        }
+                        v.el("figcaption") { v =>
+                            v.el("b") { v => v.text("Usage") }
+                            v.span { v => v.text("light theme, tokens per day") }
+                        }
                     }
-                }
-                v.el("figure", class: "shot") { v =>
-                    v.el("img") { v =>
-                        v.attr("src", "/shot-usage-light.png")
-                        v.attr("alt", "bloodrouter dashboard, Usage page, light theme, with KPI tiles and a stacked bar chart of tokens per day")
-                        v.attr("width", "1200")
-                        v.attr("height", "900")
-                        v.attr("loading", "lazy")
-                        v.attr("decoding", "async")
+                    v.el("figure", class: "shot") { v =>
+                        v.el("img") { v =>
+                            v.attr("src", "/shot-providers-light.png")
+                            v.attr("alt", "bloodrouter dashboard, Providers page, light theme, with three providers and their status dots")
+                            v.attr("width", "1200")
+                            v.attr("height", "900")
+                            v.attr("loading", "lazy")
+                            v.attr("decoding", "async")
+                        }
+                        v.el("figcaption") { v =>
+                            v.el("b") { v => v.text("Providers") }
+                            v.span { v => v.text("light theme") }
+                        }
                     }
-                    v.el("figcaption") { v =>
-                        v.span { v => v.el("b") { v => v.text("Usage") } }
-                        v.span { v => v.text("light theme") }
+                    v.el("figure", class: "shot") { v =>
+                        v.el("img") { v =>
+                            v.attr("src", "/shot-usage-dark.png")
+                            v.attr("alt", "bloodrouter dashboard, Usage page, dark theme, with KPI tiles and a stacked bar chart of tokens per day")
+                            v.attr("width", "1200")
+                            v.attr("height", "900")
+                            v.attr("loading", "lazy")
+                            v.attr("decoding", "async")
+                        }
+                        v.el("figcaption") { v =>
+                            v.el("b") { v => v.text("Usage") }
+                            v.span { v => v.text("dark theme") }
+                        }
                     }
                 }
             }
@@ -150,12 +177,12 @@ priv fn install_section(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn features_section(mut v: web.View<web.Empty>) {
+priv fn features_section(mut v: web.View<()>) {
     v.section(class: "section", id: "features") { v =>
         v.div(class: "container") { v =>
             v.div(class: "section__head") { v =>
                 v.h2 { v => v.text("What it does") }
-                v.p { v => v.text("Everything is in the dashboard, behind one password. Nothing needs a config file.") }
+                v.p { v => v.text("Everything is in the dashboard, behind one password.") }
             }
             v.div(class: "grid grid--3") { v =>
                 let items = features()
@@ -172,7 +199,7 @@ priv fn features_section(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn clients_section(mut v: web.View<web.Empty>) {
+priv fn clients_section(mut v: web.View<()>) {
     v.section(class: "section", id: "clients") { v =>
         v.div(class: "container") { v =>
             v.div(class: "section__head") { v =>
@@ -201,12 +228,12 @@ priv fn clients_section(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn footprint_section(mut v: web.View<web.Empty>) {
+priv fn footprint_section(mut v: web.View<()>) {
     v.section(class: "section", id: "footprint") { v =>
         v.div(class: "container") { v =>
             v.div(class: "section__head") { v =>
                 v.h2 { v => v.text("Small enough to forget") }
-                v.p { v => v.text("One binary, one thread, one SQLite file. Built to sit on the smallest VPS without being the reason you upgrade it.") }
+                v.p { v => v.text("One binary, one thread, one SQLite file. Built to sit on the smallest VPS you have.") }
             }
             v.div(class: "grid grid--3") { v =>
                 let items = footprint()
@@ -231,7 +258,7 @@ priv fn footprint_section(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn faq_section(mut v: web.View<web.Empty>) {
+priv fn faq_section(mut v: web.View<()>) {
     v.section(class: "section", id: "faq") { v =>
         v.div(class: "container") { v =>
             v.div(class: "section__head") { v =>
@@ -253,7 +280,7 @@ priv fn faq_section(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn cta_section(mut v: web.View<web.Empty>) {
+priv fn cta_section(mut v: web.View<()>) {
     v.section(class: "section section--tight") { v =>
         v.div(class: "container") { v =>
             v.div(class: "cta-band") { v =>
@@ -269,30 +296,67 @@ priv fn cta_section(mut v: web.View<web.Empty>) {
     }
 }
 
-/// Home. `canonical` is an absolute URL from `site.canonical("/")`: `web.Head` fields may only borrow params.
+/// Hero visual: the install, exactly as install.sh prints it (log() lines, then the final block). Static text, no animation.
+/// Terminal is evidence here, not costume: this is the product's real first-run output. Version is left out on purpose (see the repo).
+priv fn hero_term(mut v: web.View<()>) {
+    v.el("div", class: "term", label: "Terminal: installing bloodrouter in one line") { v =>
+        v.el("span", class: "term__mark") { v => v.text("Written in Blood") }
+        v.div(class: "term__bar") { v =>
+            v.span { v => v.text("bash") }
+            v.span { v => v.text("~/server") }
+        }
+        v.pre(class: "term__body") { v =>
+            v.el("span", class: "k") { v => v.text("$") }
+            v.text(" curl -fsSL https://raw.githubusercontent.com/renggap/bloodrouter/main/install.sh | sudo sh\n")
+                       v.el("span", class: "k") { v => v.text("==>") }
+            v.text(" looking up latest release\n")
+            v.el("span", class: "k") { v => v.text("==>") }
+            v.text(" downloading bloodrouter (x86_64)\n")
+            v.el("span", class: "k") { v => v.text("==>") }
+            v.text(" verifying checksum\n")
+            v.el("span", class: "k") { v => v.text("==>") }
+            v.text(" installing to /usr/local/bin/bloodrouter\n")
+            v.el("span", class: "k") { v => v.text("==>") }
+            v.text(" writing systemd unit\n")
+            v.el("span", class: "k") { v => v.text("==>") }
+            v.text(" waiting for :20130\n")
+            v.text("\nbloodrouter is running.\n")
+            v.text("  dashboard  http://<host>:20130   (set the password on first visit)\n")
+            v.text("  logs       journalctl -u bloodrouter -f\n")
+            v.text("  data       /var/lib/bloodrouter/data/bloodrouter.db\n")
+            v.el("span", class: "k") { v => v.text("$") }
+            v.el("span", class: "cur") { v => v.text(" ") }
+        }
+    }
+}
+
+/// Home. `canonical` is an absolute URL from `site.canonical("/")`.
 pub fn home(css: str, canonical: str, logo_url: str) -> str {
     let head = page_head("bloodrouter: ${TAGLINE}", DESCRIPTION, canonical, false)
-    head.styles = css
+    head.styles = [css.clone()]
     web.page(head) { v =>
         skip_link(mut v)
         header(true, logo_url, mut v)
-        v.main_el(class: "page", id: "main") { v =>
+        v.main(class: "page", id: "main") { v =>
             v.section(class: "hero") { v =>
                 v.div(class: "container hero__in") { v =>
-                    v.h1 { v => v.text(TAGLINE) }
-                    v.p(class: "hero__sub") { v =>
-                        v.text("bloodrouter sits between your apps and the model endpoints you choose: ")
-                        v.el("b") { v => v.text("any OpenAI- or Anthropic-compatible provider") }
-                        v.text(", swapped or combined without touching a client. One password. One binary. 3.5 MB of heap.")
-                    }
-                    v.div(class: "hero__cta") { v =>
-                        v.link("#install", class: "btn btn--primary") { v => v.text("Install in one line") }
-                        v.link(REPO, class: "btn btn--ghost") { v =>
-                            github_mark(mut v)
-                            v.text("View on GitHub")
+                    v.div(class: "hero__copy") { v =>
+                        v.h1 { v => v.text(TAGLINE) }
+                        v.p(class: "hero__sub") { v =>
+                            v.text("bloodrouter sits between your apps and the model endpoints you choose: ")
+                            v.el("b") { v => v.text("any OpenAI- or Anthropic-compatible provider") }
+                            v.text(", swapped or combined without touching a client. One password, 3.5 MB of heap.")
                         }
+                        v.div(class: "hero__cta") { v =>
+                            v.link("#install", class: "btn btn--primary") { v => v.text("Install in one line") }
+                            v.link(REPO, class: "btn btn--ghost") { v =>
+                                github_mark(mut v)
+                                v.text("View on GitHub")
+                            }
+                        }
+                        trust_row(mut v)
                     }
-                    trust_row(mut v)
+                    hero_term(mut v)
                 }
             }
             install_section(mut v)

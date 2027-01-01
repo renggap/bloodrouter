@@ -1,14 +1,14 @@
 /// Docs page: static, long-form, with a sticky table of contents.
 namespace site
 
-priv fn toc_link(id: str, label: str, mut v: web.View<web.Empty>) {
+priv fn toc_link(id: str, label: str, mut v: web.View<()>) {
     v.el("a", class: "toc__link", label: label) { v =>
         v.attr("href", "#${id}")
         v.text(label)
     }
 }
 
-priv fn toc(mut v: web.View<web.Empty>) {
+priv fn toc(mut v: web.View<()>) {
     v.nav(class: "toc", label: "On this page") { v =>
         v.el("div", class: "toc__title") { v => v.text("On this page") }
         toc_link("quickstart", "Quick start", mut v)
@@ -24,16 +24,16 @@ priv fn toc(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn h2(id: str, text: str, mut v: web.View<web.Empty>) {
+priv fn h2(id: str, text: str, mut v: web.View<()>) {
     v.el("h2", id: id) { v => v.text(text) }
 }
 
-priv fn h3(text: str, mut v: web.View<web.Empty>) {
+priv fn h3(text: str, mut v: web.View<()>) {
     v.el("h3") { v => v.text(text) }
 }
 
 /// Quick start: ordered, each step one action.
-priv fn sec_quickstart(mut v: web.View<web.Empty>) {
+priv fn sec_quickstart(mut v: web.View<()>) {
     h2("quickstart", "Quick start", mut v)
     v.p { v =>
         v.text("A Linux x86_64 machine with systemd. Three minutes.")
@@ -78,7 +78,7 @@ priv fn sec_quickstart(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn sec_providers(mut v: web.View<web.Empty>) {
+priv fn sec_providers(mut v: web.View<()>) {
     h2("providers", "Providers", mut v)
     v.p { v => v.text("A provider is one upstream endpoint. bloodrouter has no vendor list: whatever speaks the OpenAI or Anthropic dialect works.") }
     v.div(class: "grid grid--2") { v =>
@@ -127,7 +127,7 @@ priv fn sec_providers(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn sec_combos(mut v: web.View<web.Empty>) {
+priv fn sec_combos(mut v: web.View<()>) {
     h2("combos", "Combos", mut v)
     v.p { v => v.text("A combo is a named ordered list of provider + model steps. Clients ask for the combo name as the model.") }
     v.div(class: "grid grid--3") { v =>
@@ -151,14 +151,14 @@ priv fn sec_combos(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn sec_keys(mut v: web.View<web.Empty>) {
+priv fn sec_keys(mut v: web.View<()>) {
     h2("keys", "API keys and ACL", mut v)
     v.p { v => v.text("Keys start with br-. A key may be limited to named providers, named combos, and kinds (chat, messages, models). A key with nothing checked can use everything.") }
     v.p { v => v.text("Keys are stored hashed (argon2id, same as the dashboard password). The dashboard shows a key in full exactly once, at creation.") }
     v.p { v => v.text("Rotating: create the new key, switch clients, delete the old one. Usage rows keep the old key's name so history stays readable.") }
 }
 
-priv fn sec_clients(mut v: web.View<web.Empty>) {
+priv fn sec_clients(mut v: web.View<()>) {
     h2("clients", "Clients", mut v)
     v.p { v => v.text("Same gateway, both dialects. Replace <host> and br-... with your values.") }
     v.div(class: "tabs", role: "tablist", label: "Client") { v =>
@@ -186,7 +186,7 @@ priv fn sec_clients(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn sec_endpoints(mut v: web.View<web.Empty>) {
+priv fn sec_endpoints(mut v: web.View<()>) {
     h2("endpoints", "Endpoints", mut v)
     v.div(class: "table-wrap") { v =>
         v.el("table", class: "table") { v =>
@@ -212,7 +212,7 @@ priv fn sec_endpoints(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn sec_plugins(mut v: web.View<web.Empty>) {
+priv fn sec_plugins(mut v: web.View<()>) {
     h2("plugins", "Plugins", mut v)
     v.p { v => v.text("Plugins change requests in flight. They are off by default and toggled per dashboard.") }
     v.div(class: "grid grid--2") { v =>
@@ -227,7 +227,7 @@ priv fn sec_plugins(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn sec_operations(mut v: web.View<web.Empty>) {
+priv fn sec_operations(mut v: web.View<()>) {
     h2("operations", "Operations", mut v)
     v.el("h3") { v => v.text("Where things live") }
     v.div(class: "table-wrap") { v =>
@@ -258,7 +258,7 @@ priv fn sec_operations(mut v: web.View<web.Empty>) {
     v.p { v => v.text("journalctl -u bloodrouter. One line per request: time, key, model, provider (or combo step), status, prompt and completion tokens, latency.") }
 }
 
-priv fn sec_troubleshooting(mut v: web.View<web.Empty>) {
+priv fn sec_troubleshooting(mut v: web.View<()>) {
     h2("troubleshooting", "Troubleshooting", mut v)
     v.div(class: "faq") { v =>
         v.el("details") { v =>
@@ -284,7 +284,7 @@ priv fn sec_troubleshooting(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn sec_faq(mut v: web.View<web.Empty>) {
+priv fn sec_faq(mut v: web.View<()>) {
     h2("faq", "FAQ", mut v)
     v.div(class: "faq") { v =>
         let items = faqs()
@@ -299,14 +299,14 @@ priv fn sec_faq(mut v: web.View<web.Empty>) {
     }
 }
 
-/// Docs. `canonical`, `css`, `logo_url` are params: `web.Head` fields are `view str` and may only borrow parameters.
+/// Docs.
 pub fn docs(css: str, canonical: str, logo_url: str) -> str {
     let head = page_head("Docs: bloodrouter", "Install, providers, combos, keys, clients, endpoints, plugins, operations and troubleshooting for bloodrouter.", canonical, false)
-    head.styles = css
+    head.styles = [css.clone()]
     web.page(head) { v =>
         skip_link(mut v)
         header(true, logo_url, mut v)
-        v.main_el(class: "page", id: "main") { v =>
+        v.main(class: "page", id: "main") { v =>
             v.div(class: "container layout") { v =>
                 toc(mut v)
                 v.el("article", class: "prose") { v =>

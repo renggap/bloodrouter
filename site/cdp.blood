@@ -1,0 +1,146 @@
+/// Headless-Chrome plumbing for the site checks (verify, audit, antislop-shots): spawn google-chrome with a
+/// throwaway profile, find its page target, open the DevTools Protocol WebSocket, `send` a method, `ev`aluate
+/// JS in the page, `wait` ms. Each tool's main wraps its body in the same `provide` stack (see verify).
+namespace cdp
+
+pub struct Cdp {
+    conn: http.WsConn,
+    id: u64,
+    /// console errors and exceptions seen on the page since the Cdp was opened
+    errors: Vec<str>,
+}
+
+/// `sh -c <cmd>`, exit status ignored (cleanup commands).
+pub fn sh(cmd: str) needs { std.sys.Process } {
+    let c = std.sys.command("sh")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, cmd)
+    let _ = try { std.sys.Process.run(c)? } catch {
+        _ => std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "" },
+    }
+}
+
+/// Spawns a program silently, in its own process group; `abort` the child when done.
+pub fn spawn(program: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut c, args[i])
+    }
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false })?
+}
+
+pub fn sleep(ms: u64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(ms.to_i64()))
+}
+
+/// `GET url`, body text; "" when the connection is refused or times out (used while chrome boots).
+pub fn get_text(url: str) -> str needs { http.Client } {
+    try { http.Client.get(url)?.text()? } catch {
+        _ => "",
+    }
+}
+
+/// Polls `http://127.0.0.1:<cdp_port>/json` until chrome answers (5 s), then opens the page target's WebSocket.
+pub fn open(cdp_port: u16) -> Cdp needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, http.Client, std.tasks.Tasks } fails { std.os.Errno, std.json.Bad, std.NotFound, http.WsConnError } {
+    let url = "http://127.0.0.1:${cdp_port}/json"
+    let ws_url = ""
+    for _ in 0..50 {
+        let body = get_text(url)
+        if body.len() > 0u64 {
+            ws_url = page_ws(body)?
+            if ws_url.len() > 0u64 { break }
+        }
+        sleep(100u64)
+    }
+    // a full-page screenshot reply is one multi-MiB frame; the 1 MiB/4 MiB defaults reject it as TooLarge
+    Cdp { conn: http.WsConn.connect(ws_url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true, client: http.WsClientConfig { max_frame_bytes: 67108864u64, max_message_bytes: 67108864u64 } })?, id: 0u64, errors: [] }
+}
+
+fn page_ws(json: str) -> str fails { std.json.Bad, std.NotFound } {
+    // at(i) still fails NotFound on a bad index; the list comes from chrome so it is well-formed
+    let v = std.json.decode<std.json.Value>(json)?
+    for i in 0..v.len() {
+        let t = v.at(i)?
+        if (field(t, "type").as_str() ?? "") == "page" { return field(t, "webSocketDebuggerUrl").as_str() ?? "" }
+    }
+    ""
+}
+
+/// Sends `method` with `params` (a JSON object literal) and waits for the reply with that id; also collects
+/// console errors/exceptions from events seen meanwhile. Returns the reply's `result` object as text.
+pub fn send(mut c: Cdp, method: str, params: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { http.WsConnError, http.WsError, std.json.Bad, std.NotFound } {
+    c.id = c.id + 1u64
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), 30_000u64)
+    c.conn.send_text("{\"id\":${c.id},\"method\":\"${method}\",\"params\":${params}}", dl)?
+    while true {
+        match c.conn.next_event(dl)? {
+            .Some(.Message(.Text(s))) => {
+                let v = std.json.decode<std.json.Value>(s)?
+                let mth = field(v, "method").as_str() ?? ""
+                let mid = field(v, "id").as_u64() ?? 0u64
+                if mid == c.id {
+                    return std.json.encode<std.json.Value>(field(v, "result"))
+                }
+                if mth == "Runtime.consoleAPICalled" {
+                    if (field(field(v, "params"), "type").as_str() ?? "") == "error" { c.errors.push(s) }
+                } else if mth == "Runtime.exceptionThrown" {
+                    c.errors.push(s)
+                }
+            },
+            .Some(_) => {},
+            .None => fail http.WsError.InvalidState,
+        }
+    }
+    "{}"
+}
+
+/// `Runtime.evaluate` with `returnByValue`; the JSON-encoded `result.value` (undefined -> "null").
+pub fn ev(mut c: Cdp, expr: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { http.WsConnError, http.WsError, std.json.Bad, std.NotFound } {
+    let r = send(mut c, "Runtime.evaluate", "{\"expression\":${std.json.encode<str>(expr)},\"awaitPromise\":true,\"returnByValue\":true}")?
+    let v = std.json.decode<std.json.Value>(r)?
+    if field(v, "exceptionDetails") is .Null { return std.json.encode<std.json.Value>(field(field(v, "result"), "value")) }
+    // the page threw: surface the description so the caller's message shows the JS error, not just "Uncaught"
+    std.json.encode<std.json.Value>(field(field(field(v, "exceptionDetails"), "exception"), "description"))
+}
+
+/// `Page.navigate` to `url`, then wait (5 s max) for `document.readyState === "complete"` plus `settle` ms.
+pub fn go(mut c: Cdp, url: str, settle_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } fails { http.WsConnError, http.WsError, std.json.Bad, std.NotFound } {
+    let _ = send(mut c, "Page.navigate", "{\"url\":${std.json.encode<str>(url)}}")?
+    for _ in 0..50 {
+        if ev(mut c, "document.readyState==='complete'?1:0")? == "1" { break }
+        sleep(100u64)
+    }
+    sleep(settle_ms)
+}
+
+/// `ev` of a `JSON.stringify(...)` expression returns that string JSON-encoded once more; decode both layers.
+pub fn jlist(s: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.decode<std.json.Value>(std.json.decode<std.json.Value>(s)?.as_str() ?? "[]")?
+}
+
+/// `v[k]`, or `.Null` when missing (the tree's `get` fails NotFound; callers branch on is_*).
+pub fn field(v: std.json.Value, k: str) -> std.json.Value {
+    try { v.get(k)? } catch {
+        _ => .Null,
+    }
+}
+
+pub fn close(move c: Cdp) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    c.conn.close(http.WsClose.normal(), 1000u64)
+}
+
+test "cdp: json encode of a str quotes and escapes" {
+    assert std.json.encode<str>("a\"b") == "\"a\\\"b\""
+}
+
+test "cdp: page_ws finds the page target" {
+    let body = "[ {\"type\": \"page\", \"webSocketDebuggerUrl\": \"ws://x/y\"}, {\"type\": \"browser\"} ]"
+    assert page_ws(body)? == "ws://x/y"
+    assert page_ws("[{\"type\":\"browser\"}]")? == ""
+}
+
+test "cdp: list len and at" {
+    let v = std.json.decode<std.json.Value>("[\"/a\",\"/b\"]")?
+    assert v.len() == 2u64
+    assert (v.at(0u64)?.as_str() ?? "") == "/a"
+}

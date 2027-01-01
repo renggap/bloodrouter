@@ -1,0 +1,152 @@
+/// antislop audit pass (mode "after"): screenshots in both themes at desktop + 390px, and keyboard paths
+/// audit.blood does not cover (Tab across a tablist, Enter on summary, Escape on details[name] groups).
+/// Read-only. Usage (from repo root, after scripts/site.sh build):
+///   (cd site && blood build antislop_shots.main -o ../target/site-antislop-shots) && ./target/site-antislop-shots target/site-dist
+/// Writes target/antislop-shots/*.png. Serves <dist> with target/site-serve on :9345, chrome on :9346.
+namespace antislop_shots
+
+struct Ctx { base: str, out: str, c: cdp.Cdp }
+
+fn say(m: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(m) }
+
+/// `Page.navigate` + wait for load, then force the theme and the viewport.
+fn go(mut x: Ctx, path: str, theme: str, w: u64, h: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { http.WsConnError, http.WsError, std.json.Bad, std.NotFound } {
+    let _ = cdp.send(mut x.c, "Emulation.setDeviceMetricsOverride", "{\"width\":${w},\"height\":${h},\"deviceScaleFactor\":1,\"mobile\":${if w < 600u64 { "true" } else { "false" }}}")?
+    cdp.go(mut x.c, "${x.base}${path}", 0u64)?
+    let _ = cdp.ev(mut x.c, "document.documentElement.setAttribute('data-theme','${theme}')")?
+    cdp.sleep(150u64)
+}
+
+/// Full-page PNG to `<out>/<name>.png` (viewport height capped at 6000).
+fn shot(mut x: Ctx, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, std.tasks.Tasks } fails { http.WsConnError, http.WsError, std.json.Bad, std.NotFound, std.sys.IoError, std.Malformed } {
+    // captureBeyondViewport paints offscreen lazy images, which only start loading at capture time
+    for _ in 0..50 {
+        if cdp.ev(mut x.c, "[...document.images].every(i => i.complete)")? == "true" { break }
+        cdp.sleep(100u64)
+    }
+    let m = std.json.decode<std.json.Value>(cdp.send(mut x.c, "Page.getLayoutMetrics", "{}")?)?
+    let cs = cdp.field(m, "cssContentSize")
+    let height = cdp.field(cs, "height").as_f64() ?? 0.0
+    let cap = if height < 6000.0 { height } else { 6000.0 }
+    let r = std.json.decode<std.json.Value>(cdp.send(mut x.c, "Page.captureScreenshot", "{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"width\":${num(cdp.field(cs, "width"))},\"height\":${cap},\"scale\":1}}")?)?
+    let b64 = cdp.field(r, "data").as_str() ?? ""
+    std.sys.Fs.write_atomic("${x.out}/${name}.png", std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard))?
+}
+
+fn num(v: std.json.Value) -> str { std.json.encode<std.json.Value>(v) }
+
+/// `ev` result as plain text: JSON strings unquoted, anything else (true, null, numbers) verbatim.
+fn txt(s: str) -> str { try { std.json.decode<std.json.Value>(s)?.as_str() ?? s } catch { _ => s } }
+
+/// keyDown + keyUp of a named key (`win` = the key's own first char for windowsVirtualKeyCode, as the bun tool did).
+fn key(mut x: Ctx, k: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { http.WsConnError, http.WsError, std.json.Bad, std.NotFound } {
+    let code = "${k.byte(0u64)}"
+    let _ = cdp.send(mut x.c, "Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":\"${k}\",\"code\":\"${k}\",\"windowsVirtualKeyCode\":${code}}")?
+    let _ = cdp.send(mut x.c, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":\"${k}\",\"code\":\"${k}\",\"windowsVirtualKeyCode\":${code}}")?
+    cdp.sleep(80u64)
+}
+
+/// `tag.firstclass "text" y=<top>` of the active element.
+fn active(mut x: Ctx) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { http.WsConnError, http.WsError, std.json.Bad, std.NotFound } {
+    std.json.decode<std.json.Value>(cdp.ev(mut x.c, "(()=>{const a=document.activeElement;const r=a.getBoundingClientRect();return a.tagName.toLowerCase()+'.'+(a.className?.baseVal??a.className??'').toString().split(' ')[0]+' \"'+(a.textContent||a.getAttribute('aria-label')||'').trim().slice(0,22)+'\" y='+Math.round(r.top)})()")?)?.as_str() ?? ""
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.os.Errno, std.NotFound, std.sys.Nonzero, std.json.Bad, http.WsConnError, http.WsError, http.ClientError } {
+    let args = std.os.args()
+    let dist = if args.len() > 0u64 { args[0].clone() } else { "target/site-dist".clone() }
+    let out = match std.sys.Env.var("SHOTS") { .Some(v) => v, .None => "target/antislop-shots" }
+    let port: u16 = 9345u16
+    let base = "http://127.0.0.1:${port}"
+    let cdp_port: u16 = 9346u16
+    let prof = "/tmp/bloodrouter-antislop-prof"
+    provide { std.tasks.PoolTasks } {
+        provide { tls.Disabled } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+                provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                    cdp.sh("rm -rf ${prof}")
+                    cdp.sh("mkdir -p ${out}")
+                    let srv = cdp.spawn("./target/site-serve", [dist.clone(), "${port}"])?
+                    defer std.sys.IoChild.abort(move srv)
+                    let chrome = cdp.spawn("google-chrome", ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=${cdp_port}", "--window-size=1280,1000", "--user-data-dir=${prof}", "--hide-scrollbars", "about:blank"])?
+                    defer std.sys.IoChild.abort(move chrome)
+                    run(base, out, cdp_port)?
+                    cdp.sh("rm -rf ${prof}")
+                    0u8
+                }
+            }
+        }
+    }
+}
+
+fn run(move base: str, move out: str, cdp_port: u16) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, http.Client, std.sys.Fs, std.tasks.Tasks } fails { std.os.Errno, std.json.Bad, std.NotFound, http.WsConnError, http.WsError, std.sys.IoError, std.Malformed } {
+    let x = Ctx { base: base, out: out, c: cdp.open(cdp_port)? }
+    defer cdp.close(move x.c)
+    let _ = cdp.send(mut x.c, "Page.enable", "{}")?
+    let _ = cdp.send(mut x.c, "Runtime.enable", "{}")?
+    for pi in 0..2 {
+        let p = if pi == 0 { "/" } else { "/docs/" }
+        let nm = if pi == 0 { "home" } else { "docs" }
+        for theme in ["dark", "light"] {
+            go(mut x, p, theme, 1280u64, 1000u64)?
+            shot(mut x, "${nm}-${theme}-desktop")?
+        }
+    }
+    for pi in 0..2 {
+        let p = if pi == 0 { "/" } else { "/docs/" }
+        let nm = if pi == 0 { "home" } else { "docs" }
+        go(mut x, p, "dark", 390u64, 844u64)?
+        shot(mut x, "${nm}-dark-390")?
+    }
+    go(mut x, "/", "light", 390u64, 844u64)?
+    shot(mut x, "home-light-390")?
+
+    // Keyboard: Tab from the top on the home page, record the order through the first tablist and into the panel.
+    go(mut x, "/", "dark", 1280u64, 1000u64)?
+    let _ = cdp.ev(mut x.c, "document.activeElement?.blur(); window.scrollTo(0,0)")?
+    say("TAB ORDER (home):")
+    let order: Vec<str> = []
+    for i in 0..16 {
+        key(mut x, "Tab")?
+        let a = active(mut x)?
+        say("  ${i + 1u64}. ${a}")
+        order.push(a)
+    }
+    // Arrow keys inside the install tablist: R-32 + ARIA tabs pattern.
+    let tab_idx = find_tab(order)
+    if tab_idx >= 0i64 {
+        key(mut x, "ArrowRight")?
+        say("  ArrowRight on tab -> ${active(mut x)?}")
+        say("  manual panel visible after ArrowRight: ${txt(cdp.ev(mut x.c, "!document.querySelector('[data-bw-panel-group=install][data-bw-panel-id=manual]').hidden")?)}")
+    } else {
+        say("  (no tab button reached in 16 stops)")
+    }
+    // Enter on a FAQ summary opens it; a details[name] group closes the previous one (no Escape semantics exist natively).
+    let _ = cdp.ev(mut x.c, "document.querySelector('details[name=faq] summary').focus()")?
+    key(mut x, "Enter")?
+    say("  Enter on summary -> open=${txt(cdp.ev(mut x.c, "document.querySelector('details[name=faq]').open")?)}")
+    let _ = cdp.ev(mut x.c, "document.querySelectorAll('details[name=faq] summary')[1].focus()")?
+    key(mut x, "Enter")?
+    say("  Enter on 2nd summary -> first now open=${txt(cdp.ev(mut x.c, "document.querySelectorAll('details[name=faq]')[0].open")?)} second open=${txt(cdp.ev(mut x.c, "document.querySelectorAll('details[name=faq]')[1].open")?)}")
+    key(mut x, "Escape")?
+    say("  Escape closes any open details? ${txt(cdp.ev(mut x.c, "document.querySelectorAll('details[name=faq][open]').length===0")?)}")
+    // Theme buttons keyboard operable + visible focus ring
+    let _ = cdp.ev(mut x.c, "document.querySelector('[data-theme-btn=light]').focus()")?
+    let ring = txt(cdp.ev(mut x.c, "(()=>{const s=getComputedStyle(document.activeElement);return s.outlineStyle+' '+s.outlineWidth+' '+s.outlineColor})()")?)
+    key(mut x, "Enter")?
+    say("  theme btn focus: outline=${ring}; Enter -> data-theme=${txt(cdp.ev(mut x.c, "document.documentElement.getAttribute('data-theme')")?)}")
+    // Copy button: visible feedback state
+    let _ = cdp.ev(mut x.c, "document.querySelector('.code__copy').focus()")?
+    key(mut x, "Enter")?
+    cdp.sleep(100u64)
+    say("  copy btn after Enter: text=${txt(cdp.ev(mut x.c, "document.querySelector('.code__copy').textContent.trim()")?)} data-copied=${txt(cdp.ev(mut x.c, "document.querySelector('.code__copy').dataset.copied")?)}")
+    // Hover/active states exist on every interactive class (R-39: distinct, never color alone is not required, but distinct is)
+    say("  interactive selectors present: ${txt(cdp.ev(mut x.c, "JSON.stringify(['.btn','.btn--primary','.tab','.code__copy','.nav a','.faq summary','.toc a','.footer a'].map(s=>{const el=document.querySelector(s);if(!el)return s+':missing';el.matches(':hover');return s}))")?)}")
+    say("shots -> ${x.out}")
+}
+
+fn find_tab(order: Vec<str>) -> i64 {
+    for i in 0..order.len() {
+        if order[i].starts_with("button.tab") { return i.to_i64() }
+    }
+    -1i64
+}

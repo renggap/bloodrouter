@@ -42,7 +42,7 @@ fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { 
         return false
     }
 
-    let site = web_build.Site.new(out_dir)
+    let site = web.build.Site.new(out_dir)
     site.origin = ORIGIN
     site.public_dir = "site/public"
     site.tap_file = "site/js/blood-tap.min.js"

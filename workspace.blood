@@ -1,7 +1,7 @@
 // bloodrouter: custom-provider AI gateway + blood-web dashboard.
 // Pinned to the toolchain blood-web pins (see anomalyco/blood-web workspace.blood).
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: [".", "site"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock], source: .Blood }

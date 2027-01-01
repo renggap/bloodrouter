@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Marketing site (site/) built with blood-web. Usage: scripts/site.sh build|preview|shots|verify|audit|test|deploy
-# build  -> target/site-dist (static, 0 B WASM). preview -> http://127.0.0.1:20997. deploy -> Cloudflare Pages
+# build  -> target/site-dist (static, 0 B WASM). preview -> http://127.0.0.1:20997 (target/site-serve, built from site/serve.blood). deploy -> Cloudflare Pages
 # project `bloodrouter` (production branch main). Never touches ./bloodrouter or the systemd service.
 # verify -> links, theme, tabs, copy, SEO. audit -> UI checklists: contrast, targets, overflow, focus, mobile.
+# Every tool is a Blood program in site/ (cdp.blood drives headless chrome over the DevTools protocol).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$PATH:$HOME/.blood/bin"
@@ -15,19 +16,23 @@ case "$cmd" in
     ;;
   preview)
     [ -f "$OUT/index.html" ] || "$0" build
-    bun site/serve.ts "$OUT" 20997
+    (cd site && blood build serve_preview.main -o ../target/site-serve)
+    ./target/site-serve "$OUT" 20997
     ;;
   shots)
-    bash test/smoke.sh >/dev/null 2>&1 || true   # warms nothing; keeps mock + binary honest (ignored on purpose)
-    timeout 120 bun site/shots.ts
+    bash test/smoke.sh >/dev/null 2>&1 || true   # builds target/bloodrouter + keeps the mock honest (ignored on purpose)
+    (cd site && blood build shots.main -o ../target/site-shots)
+    timeout 120 ./target/site-shots
     ;;
   verify)
     "$0" build >/dev/null
-    bun site/verify.ts "$OUT"
+    (cd site && blood build serve_preview.main -o ../target/site-serve && blood build verify.main -o ../target/site-verify)
+    ./target/site-verify "$OUT"
     ;;
   audit)
     "$0" build >/dev/null
-    bun site/audit.ts "$OUT"
+    (cd site && blood build serve_preview.main -o ../target/site-serve && blood build audit.main -o ../target/site-audit)
+    ./target/site-audit "$OUT"
     ;;
   test)
     (cd site && blood test)

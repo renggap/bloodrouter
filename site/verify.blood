@@ -1,0 +1,137 @@
+/// Headless-browser checks on the built site: every internal link resolves, theme toggle works, tabs switch,
+/// copy button reports Copied, JSON-LD parses, no console errors. Usage (from repo root, after scripts/site.sh build):
+///   (cd site && blood build verify.main -o ../target/site-verify) && ./target/site-verify target/site-dist
+/// Serves <dist> with target/site-serve on :9339 (same process, spawned) and drives google-chrome over CDP.
+namespace verify
+
+struct Rep { pass: u32, fail: u32 }
+
+fn ok(mut r: Rep, c: bool, m: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${if c { "ok   " } else { "FAIL " }}${m}")
+    if c { r.pass = r.pass + 1u32 } else { r.fail = r.fail + 1u32 }
+}
+
+fn js(b: str) -> str { std.json.encode<str>(b) }
+
+/// `base + u` answers 200 (or is a bare `/#fragment`).
+fn resolves(url: str, fragment_ok: bool) -> bool needs { http.Client } {
+    if fragment_ok { return true }
+    try { http.Client.get(url)?.status == 200u16 } catch {
+        _ => false,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno, std.NotFound, std.sys.Nonzero, std.json.Bad, http.WsConnError, http.WsError, http.ClientError } {
+    let args = std.os.args()
+    let dist = if args.len() > 0u64 { args[0].clone() } else { "target/site-dist".clone() }
+    let port: u16 = 9339u16
+    let base = "http://127.0.0.1:${port}"
+    let cdp_port: u16 = 9340u16
+    let prof = "/tmp/bloodrouter-site-verify-prof"
+    provide { std.tasks.PoolTasks } {
+        provide { tls.Disabled } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+                provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                    cdp.sh("rm -rf ${prof}")
+                    let srv = cdp.spawn("./target/site-serve", [dist.clone(), "${port}"])?
+                    defer std.sys.IoChild.abort(move srv)
+                    let chrome = cdp.spawn("google-chrome", ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=${cdp_port}", "--window-size=1280,900", "--user-data-dir=${prof}", "about:blank"])?
+                    defer std.sys.IoChild.abort(move chrome)
+                    let r = run(base, cdp_port)?
+                    cdp.sh("rm -rf ${prof}")
+                    std.sys.Stdio.eprintln("\n${r.pass} passed, ${r.fail} failed")
+                    if r.fail > 0u32 { 1u8 } else { 0u8 }
+                }
+            }
+        }
+    }
+}
+
+fn run(base: str, cdp_port: u16) -> Rep needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, http.Client, std.tasks.Tasks } fails { std.os.Errno, std.json.Bad, std.NotFound, http.WsConnError, http.WsError } {
+    let c = cdp.open(cdp_port)?
+    defer cdp.close(move c)
+    let r = Rep { pass: 0u32, fail: 0u32 }
+    let _ = cdp.send(mut c, "Page.enable", "{}")?
+    let _ = cdp.send(mut c, "Runtime.enable", "{}")?
+    let _ = cdp.send(mut c, "Browser.grantPermissions", "{\"origin\":\"${base}\",\"permissions\":[\"clipboardReadWrite\",\"clipboardSanitizedWrite\"]}")?
+    // 1. every page: internal refs resolve (HTTP), exactly one h1, title, canonical, og:image, JSON-LD
+    for p in ["/", "/docs/", "/changelog/", "/404.html"] {
+        cdp.go(mut c, "${base}${p}", 100u64)?
+        let urls = cdp.ev(mut c, "JSON.stringify([...new Set([...document.querySelectorAll('a[href^=\"/\"],img[src^=\"/\"],link[href^=\"/\"],script[src^=\"/\"]')].map(e=>e.getAttribute('href')||e.getAttribute('src')))])")?
+        let list = cdp.jlist(urls)?
+        let bad = ""
+        for i in 0..list.len() {
+            let u = list.at(i)?.as_str() ?? ""
+            if !resolves("${base}${u}", u.starts_with("/#")) { bad = "${bad}${u}," }
+        }
+        ok(mut r, bad.len() == 0u64, "${p} ${list.len()} internal refs resolve${if bad.len() > 0u64 { " (bad: ${bad})" } else { "" }}")
+        ok(mut r, cdp.ev(mut c, "document.querySelectorAll('h1').length")? == "1", "${p} exactly one h1")
+        ok(mut r, cdp.ev(mut c, "document.title.length>10")? == "true", "${p} title")
+        ok(mut r, cdp.ev(mut c, "document.querySelectorAll('link[rel=canonical]').length")? == "1", "${p} exactly one canonical")
+        ok(mut r, cdp.ev(mut c, "!!document.querySelector('link[rel=canonical][href^=\"https://bloodrouter.pages.dev\"]')")? == "true", "${p} absolute canonical")
+        ok(mut r, cdp.ev(mut c, "!!document.querySelector('meta[property=\"og:image\"]')")? == "true", "${p} og:image")
+        ok(mut r, cdp.ev(mut c, "(()=>{try{return JSON.parse(document.querySelector('script[type=\"application/ld+json\"]').textContent)['@type']}catch(e){return null}})()")? == js("SoftwareApplication"), "${p} JSON-LD parses with @type")
+    }
+    // 2. 404 is noindex, not in sitemap; sitemap lists the three pages
+    cdp.go(mut c, "${base}/404.html", 100u64)?
+    ok(mut r, cdp.ev(mut c, "!!document.querySelector('meta[name=robots][content=noindex]')")? == "true", "404 noindex")
+    let sm = cdp.get_text("${base}/sitemap.xml")
+    ok(mut r, !sm.contains("404") && sm.contains("/docs/") && sm.contains("/changelog/") && sm.contains("pages.dev/</loc>"), "sitemap: 3 pages, no 404")
+    // 3. theme toggle: DocAttr tap + remember
+    cdp.go(mut c, "${base}/", 100u64)?
+    ok(mut r, cdp.ev(mut c, "getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()")? != js(""), "css vars present")
+    let _ = cdp.ev(mut c, "document.querySelector('[data-theme-btn=light]').click()")?
+    cdp.sleep(150u64)
+    ok(mut r, cdp.ev(mut c, "document.documentElement.getAttribute('data-theme')")? == js("light"), "theme toggle sets data-theme=light")
+    ok(mut r, cdp.ev(mut c, "localStorage.getItem('bw:data-theme')")? == js("light"), "theme remembered in localStorage")
+    cdp.go(mut c, "${base}/docs/", 100u64)?
+    ok(mut r, cdp.ev(mut c, "document.documentElement.getAttribute('data-theme')")? == js("light"), "theme restored before paint on next page")
+    let _ = cdp.ev(mut c, "document.querySelector('[data-theme-btn=dark]').click()")?
+    cdp.sleep(150u64)
+    ok(mut r, cdp.ev(mut c, "document.documentElement.getAttribute('data-theme')")? == js("dark"), "theme toggle back to dark")
+    // 4. tabs (install group)
+    cdp.go(mut c, "${base}/", 100u64)?
+    let _ = cdp.ev(mut c, "document.querySelector('[data-bw-group=install][data-bw-panel=manual]').click()")?
+    cdp.sleep(150u64)
+    ok(mut r, cdp.ev(mut c, "document.querySelector('[data-bw-panel-group=install][data-bw-panel-id=manual]').hidden===false && document.querySelector('[data-bw-panel-group=install][data-bw-panel-id=systemd]').hidden===true")? == "true", "install tab switches panel")
+    ok(mut r, cdp.ev(mut c, "document.querySelector('[data-bw-group=install][data-bw-panel=manual]').getAttribute('aria-selected')==='true'")? == "true", "tab aria-selected moves")
+    let _ = cdp.ev(mut c, "document.querySelector('[data-bw-group=client][data-bw-panel=anthropic]').click()")?
+    cdp.sleep(150u64)
+    ok(mut r, cdp.ev(mut c, "document.querySelector('[data-bw-panel-group=client][data-bw-panel-id=anthropic]').textContent.includes('anthropic.Anthropic')")? == "true", "client tab shows Anthropic snippet")
+    // 5. copy button: tap `done` text is wired (clipboard write itself is not observable headless, see tap runtime)
+    ok(mut r, cdp.ev(mut c, "document.querySelector('.code__copy').dataset.bwDone")? == js("Copied") && cdp.ev(mut c, "document.querySelector('.code__copy').dataset.bwCopy.length>10")? == "true", "copy button has bwDone=Copied and bwCopy payload")
+    // 6. details/summary toggle, toc anchors exist
+    cdp.go(mut c, "${base}/", 100u64)?
+    let _ = cdp.ev(mut c, "document.querySelector('details[name=faq] summary').click()")?
+    cdp.sleep(100u64)
+    ok(mut r, cdp.ev(mut c, "document.querySelector('details[name=faq]').open")? == "true", "faq details opens")
+    cdp.go(mut c, "${base}/docs/", 100u64)?
+    let ids = cdp.ev(mut c, "JSON.stringify([...document.querySelectorAll('.toc a')].map(a=>a.getAttribute('href').slice(1)))")?
+    // `ids` is the JSON.stringify text, JSON-encoded once more by `ev`; the page needs the inner text
+    let ids_js = std.json.decode<std.json.Value>(ids)?.as_str() ?? "[]"
+    let missing = cdp.ev(mut c, "JSON.stringify(${ids_js}.filter(i=>!document.getElementById(i)))")?
+    let miss = if missing == "[]" { "" } else { " missing: ${missing}" }
+    ok(mut r, missing == js("[]"), "docs: every toc target id exists (${count(ids)?})${miss}")
+    let errs = if c.errors.len() > 0u64 { head(c.errors[0], 200u64) } else { "" }
+    ok(mut r, c.errors.len() == 0u64, "no console errors: ${errs}")
+    // 7. llms.txt and manifest
+    let ll = cdp.get_text("${base}/llms.txt")
+    ok(mut r, ll.starts_with("# bloodrouter") && ll.contains("/v1/chat/completions") && (ll_type("${base}/llms.txt")).contains("text/plain"), "llms.txt served as text/plain")
+    let mf = std.json.decode<std.json.Value>(cdp.get_text("${base}/site.webmanifest"))?
+    ok(mut r, (cdp.field(mf, "name").as_str() ?? "") == "bloodrouter" && (cdp.field(cdp.field(mf, "icons").at(0u64)?, "src").as_str() ?? "") == "/favicon.svg", "webmanifest parses")
+    r
+}
+
+fn head(s: str, n: u64) -> str {
+    if s.len() <= n { s } else { s[0u64..n].clone() }
+}
+
+fn ll_type(url: str) -> str needs { http.Client } {
+    try { http.Client.get(url)?.header("content-type") ?? "" } catch {
+        _ => "",
+    }
+}
+
+fn count(json: str) -> u64 fails { std.json.Bad, std.NotFound } {
+    cdp.jlist(json)?.len()
+}

@@ -1,10 +1,10 @@
-/// bloodrouter.pages.dev: static marketing site built with blood-web `web` + `web_build` (Tier 0/1, 0 B WASM).
+/// bloodrouter.pages.dev: static marketing site built with blood-web `web` + `web.build` (Tier 0/1, 0 B WASM).
 Package {
     name: "site"
     src: "."
     entry: "site.main"
-    // .Env for std.os.args() (optional output directory); .Fs/.Stdio for web_build.
-    caps: [.Fs, .Stdio, .Env]
+    // .Env for std.os.args() (optional output directory); .Fs/.Stdio for web.build; the rest for http + the chrome tools (serve, cdp, verify, audit, shots).
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Fs]
-    deps: [Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "fe2e5533e2b62fe3bba2ee3dc16521279a2ce63a", path: "pkg/web" } }, Dep { name: "web_build", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "fe2e5533e2b62fe3bba2ee3dc16521279a2ce63a", path: "pkg/web_build" }, caps: [.Fs, .Stdio] }]
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }, Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "8c85c3e72a82c64792a0ede1a312526b9948f596", path: "pkg/web" } }, Dep { name: "web.build", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "8c85c3e72a82c64792a0ede1a312526b9948f596", path: "pkg/web/build" }, caps: [.Fs, .Stdio] }, Dep { name: "tls", source: .Blood, caps: [.Fs] }]
 }

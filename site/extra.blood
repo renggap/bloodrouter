@@ -3,11 +3,11 @@ namespace site
 
 pub fn not_found(css: str, logo_url: str) -> str {
     let head = page_head("Page not found: bloodrouter", "That page does not exist.", ORIGIN, true)
-    head.styles = css
+    head.styles = [css.clone()]
     web.page(head) { v =>
         skip_link(mut v)
         header(true, logo_url, mut v)
-        v.main_el(class: "page", id: "main") { v =>
+        v.main(class: "page", id: "main") { v =>
             v.section(class: "k404") { v =>
                 v.div(class: "container") { v =>
                     v.h1 { v => v.text("404") }

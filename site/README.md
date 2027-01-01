@@ -1,6 +1,6 @@
 # bloodrouter.pages.dev
 
-Static marketing site for bloodrouter, built with [blood-web](https://github.com/anomalyco/blood-web) (`web` + `web_build`, Tier 0/1, 0 B WASM, 1420 B of tap JS). Deployed to Cloudflare Pages at `https://bloodrouter.pages.dev`.
+Static marketing site for bloodrouter, built with [blood-web](https://github.com/anomalyco/blood-web) (`web` + `web.build`, Tier 0/1, 0 B WASM, 1420 B of tap JS). Deployed to Cloudflare Pages at `https://bloodrouter.pages.dev`.
 
 ## Files
 
@@ -16,18 +16,22 @@ Static marketing site for bloodrouter, built with [blood-web](https://github.com
 | `content_tests.blood` | drift guards: site `VERSION` == `package.blood` == `update.VERSION`; `INSTALL_CMD` == the usage line in `install.sh`. |
 | `styles.css` | tokens: `--bg #111827`, `--acc #bef264`, system fonts, `html[data-theme]` light/dark. |
 | `public/` | `logo.svg`, `og.png`, `shot-*.png` (committed, so the build needs no browser). |
-| `js/blood-tap.min.js` | vendored tap runtime (copied into dist by `web_build`). |
-| `shots.ts` | regenerates `public/shot-*.png` from an isolated instance on `:20995` (mock upstream, scratch db). |
-| `serve.ts` | static preview on `:20997`. |
-| `verify.ts` | headless Chrome checks on the built dist: links, one h1, canonical, og:image, JSON-LD, 404 noindex, sitemap, theme, tabs, copy, FAQ, TOC, no console errors. |
-| `../scripts/site.sh` | `build \| preview \| shots \| verify \| test \| deploy`. |
+| `js/blood-tap.min.js` | vendored tap runtime (copied into dist by `web.build`). |
+| `serve.blood` | static preview on `:20997` (also serves the dist to the tools below on a scratch port). |
+| `cdp.blood` | headless chrome over the DevTools protocol (`Runtime.evaluate`, keys, screenshots); shared by the three tools. |
+| `verify.blood` | checks on the built dist: links, one h1, exactly one canonical, og:image, JSON-LD, 404 noindex, sitemap, theme, tabs, copy, FAQ, TOC, no console errors. 44 checks. |
+| `audit.blood` | UI checklists: contrast per theme, tap targets, overflow, reduced motion, lang, headings, alt, focus rings, 390px nav, 200% zoom. 83 checks. |
+| `antislop_shots.blood` | full-page shots both themes + keyboard paths into `target/antislop-shots/`. |
+| `shots.blood` | regenerates `public/shot-*.png` from an isolated instance on `:20995` (mock upstream, scratch db; the mock, seed and backdate steps stay `bun test/*`). |
+| `../scripts/site.sh` | `build \| preview \| shots \| verify \| audit \| test \| deploy`. |
 
 ## Workflow
 
 ```sh
 scripts/site.sh build     # blood build site.main -o target/site-build && ./target/site-build target/site-dist
 scripts/site.sh preview   # http://127.0.0.1:20997
-scripts/site.sh verify    # bun site/verify.ts target/site-dist
+scripts/site.sh verify    # ./target/site-verify target/site-dist (44 checks)
+scripts/site.sh audit     # ./target/site-audit target/site-dist (83 checks)
 scripts/site.sh test      # (cd site && blood test)
 scripts/site.sh shots     # dashboard screenshots (needs ./target/bloodrouter + bun + google-chrome)
 scripts/site.sh deploy    # wrangler pages deploy (ask first)

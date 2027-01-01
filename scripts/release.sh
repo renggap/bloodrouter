@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cut a GitHub release with the prebuilt binary the installer and the in-app updater consume.
-# Usage: scripts/release.sh v0.1.4 ["notes"]   (needs: blood 0.0.28 on PATH, gh auth)
+# Usage: scripts/release.sh v0.1.4 ["notes"]   (needs: blood 0.0.30 on PATH, gh auth)
 # Publishes: bloodrouter-linux-x86_64, SHA256SUMS ("<hex>  bloodrouter-linux-x86_64").
 set -euo pipefail
 cd "$(dirname "$0")/.."
