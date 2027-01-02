@@ -6,5 +6,5 @@ Package {
     // .Env for std.os.args() (optional output directory); .Fs/.Stdio for web.build; the rest for http + the chrome tools (serve, cdp, verify, audit, shots).
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Fs]
-    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }, Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "8c85c3e72a82c64792a0ede1a312526b9948f596", path: "pkg/web" } }, Dep { name: "web.build", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "8c85c3e72a82c64792a0ede1a312526b9948f596", path: "pkg/web/build" }, caps: [.Fs, .Stdio] }, Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }, Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "4228c250d7756acc2e76cec09760fca1f6dd2510", path: "pkg/web" } }, Dep { name: "web.build", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "4228c250d7756acc2e76cec09760fca1f6dd2510", path: "pkg/web/build" }, caps: [.Fs, .Stdio] }, Dep { name: "tls", source: .Blood, caps: [.Fs] }]
 }

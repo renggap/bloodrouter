@@ -45,9 +45,18 @@ fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { 
     let site = web.build.Site.new(out_dir)
     site.origin = ORIGIN
     site.public_dir = "site/public"
-    site.tap_file = "site/js/blood-tap.min.js"
+    // No `tap_file`/`theme_file`: `web.runtime` embeds both bundles, so they track the pinned blood-web rev
+    // instead of a vendored copy. `clean` swaps the dist in so stale hashed assets go; `prune` off
+    // because it only adds a `.bw-manifest` that would be uploaded publicly (clean already handles staleness).
+    // No `precompress`: Cloudflare Pages brotlis/gzips at the edge, sidecars would only be uploaded as dead files.
+    site.clean = true
+    site.prune = false
+    // `check_html` fails the build on broken links, duplicate ids, img without alt/dimensions and inline
+    // scripts; `emit_csp` then locks the pages to `script-src 'self'` with nothing inline to exempt.
+    site.check_html = true
+    site.emit_csp = true
 
-    let css_url = site.add_asset("styles.css", "site/styles.css")?
+    let css_url = site.add_css_bundle("styles.css", ["site/styles.css"])?
     let logo_url = site.add_asset("logo.svg", "assets/logo.svg")?
 
     site.add_html("/", home(css_url, site.canonical("/"), logo_url))
@@ -59,7 +68,10 @@ fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { 
 
     let rep = site.build()?
     std.sys.Stdio.write_out(rep.format_table())?
-    true
+    for i in 0..rep.warnings.len() {
+        std.sys.Stdio.eprintln("site build warning: ${rep.warnings[i]}")
+    }
+    rep.warnings.is_empty()
 }
 
 pub fn main() -> u8 {

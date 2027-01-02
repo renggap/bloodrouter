@@ -1,6 +1,15 @@
 Lock {
   deps: [
     LockedDep {
+      name: "brotli"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.30"
+      commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      hash: "blake3:c9bfaf604970bd77943cb8ca4060b33ce94ffdf8f4a462d05bc73d8329276c07"
+      path: "pkg/brotli"
+    }
+    LockedDep {
       name: "bsqlite"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -123,8 +132,8 @@ Lock {
       name: "web"
       url: "https://github.com/anomalyco/blood-web.git"
       version: "0.1.0"
-      commit: "8c85c3e72a82c64792a0ede1a312526b9948f596"
-      hash: "blake3:bede3e8250e921a7869dcb86165e3cf7e03ef3ddadca9f46892598a22766d9a5"
+      commit: "4228c250d7756acc2e76cec09760fca1f6dd2510"
+      hash: "blake3:1dda5e267c3a433d315a9ff36bf1434896076d29b4550356d3159c4646bde60b"
       path: "pkg/web"
       deps: ["motion"]
     }
@@ -132,18 +141,18 @@ Lock {
       name: "web.build"
       url: "https://github.com/anomalyco/blood-web.git"
       version: "0.1.0"
-      commit: "8c85c3e72a82c64792a0ede1a312526b9948f596"
-      hash: "blake3:6d23fa8747efaee68c4db2ad5d18fdd4f3180ebe8a894648ad7038862a8f0791"
+      commit: "4228c250d7756acc2e76cec09760fca1f6dd2510"
+      hash: "blake3:f33eb45fdd72652bfdf8eb1b26faad9cfc7908016f7969bb2a5f7c418b860205"
       path: "pkg/web/build"
-      deps: ["web", "web.runtime"]
+      deps: ["brotli", "web", "web.runtime"]
       caps: [.Fs, .Stdio]
     }
     LockedDep {
       name: "web.runtime"
       url: "https://github.com/anomalyco/blood-web.git"
       version: "0.1.0"
-      commit: "8c85c3e72a82c64792a0ede1a312526b9948f596"
-      hash: "blake3:5418cbd9db6601bd076b94774076101fd7315d22549d0fb7e8af5a1f55c08435"
+      commit: "4228c250d7756acc2e76cec09760fca1f6dd2510"
+      hash: "blake3:561389e5244902d2d305df7164ee399e0a4ec4380a0977a806ec6b643404b13d"
       path: "pkg/web/runtime"
     }
   ]

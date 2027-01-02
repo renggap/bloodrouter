@@ -46,11 +46,10 @@ pub fn icon(name: str, mut v: web.View<()>) {
     }
 }
 
-/// Theme restore before first paint, so there is no flash. Tiny, inline, no runtime dependency.
-pub const THEME_INIT: str = "(function(){try{var t=localStorage.getItem('bw:data-theme');if(t)document.documentElement.setAttribute('data-theme',t)}catch(e){}})()"
-
 /// Head with canonical, Open Graph, Twitter, JSON-LD. `canonical` must be an absolute URL.
 /// `Head.title/description/canonical` are `view str`, so they may only borrow fn parameters, never locals.
+/// `theme` makes `web.build` emit the blocking `blood-theme` script that restores the remembered
+/// `data-theme` before first paint (same `bw:data-theme` key the DocAttr tap writes), CSP-safe.
 pub fn page_head(title: str, desc: str, canonical: str, noindex: bool) -> web.Head {
     let more = head_tags(title, desc, canonical)
     web.Head {
@@ -60,6 +59,7 @@ pub fn page_head(title: str, desc: str, canonical: str, noindex: bool) -> web.He
         icon: "/favicon.svg",
         theme_color: "#111827",
         styles: [], // set by the page fn: the hashed stylesheet URL
+        theme: ["data-theme"],
         noindex,
         more: move more,
     }
@@ -70,7 +70,6 @@ priv fn head_tags(title: str, desc: str, canonical: str) -> Vec<web.Head.Tag> {
     let more: Vec<web.Head.Tag> = [
         web.Head.Tag.meta("color-scheme", "dark light"),
         web.Head.Tag.link("manifest", "/site.webmanifest"),
-        web.Head.Tag { kind: "script", attrs: [], body: THEME_INIT },
         web.Head.Tag.meta("og:site_name", "bloodrouter"),
         web.Head.Tag.meta("og:title", title),
         web.Head.Tag.meta("og:description", desc),
@@ -230,7 +229,7 @@ pub fn code_block(code: str, mut v: web.View<()>) {
 }
 
 /// Tab button. Pair with `panel` using the same `group`/`id`.
-/// Every tab is a Tab stop (`tabindex=0`): the tap runtime is click-only (1.4 KB, no keydown), so a roving
+/// Every tab is a Tab stop (`tabindex=0`): the tap runtime is click-only (no keydown), so a roving
 /// tabindex would make unselected tabs unreachable by keyboard. Enter on a focused tab fires the click.
 pub fn tab(group: str, id: str, label: str, selected: bool, mut v: web.View<()>) {
     v.el("button", class: "tab", role: "tab", label: label) { v =>
