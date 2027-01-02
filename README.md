@@ -16,7 +16,7 @@ AI gateway for **custom providers only**: any OpenAI- or Anthropic-compatible en
 - Cross-dialect: an OpenAI client can hit an Anthropic provider and vice versa (stream + non-stream, tools).
   Upstream error bodies (status >= 400) pass through verbatim.
 - Combos: a named list of `{providerId, model, weight?}` steps. `kind` = `fallback` (first step, then next on failure), `round-robin` (start rotates each request) or `weighted` (start picked randomly by per-step `weight`, default 1); the remaining steps always serve as fallbacks. Circuit breaker opens a provider for 60s after 3 consecutive 5xx/transport failures.
-- API keys (`br-<hex>`) for clients, optional ACL `{"providers":[id],"combos":[name],"kinds":["llm"]}` (empty = allow all); usage logged with prompt/completion tokens.
+- API keys (`br-<hex>`) for clients, optional ACL `{"providers":[id],"combos":[name],"kinds":["llm"]}` (empty = allow all); optional monthly token budget (`max_tokens`, prompt + completion, resets on the 1st; 0 = unlimited, enforced before the upstream call so an over-budget key gets `429` + `Retry-After` instead of a bill) and expiry (`expires_at`, ISO 8601; an expired key gets `401`). Usage logged with prompt/completion tokens.
 - Dashboard at `/`: Home (base URL, endpoints, ready-to-copy curl + OpenAI/Anthropic SDK snippets with your first key), providers (add/edit/delete with a **Test provider** probe), keys, combos, plugins, usage (KPIs + per-day and per-month charts, last 1000 requests paged). Setup sets the password on first visit; dark/light theme toggle.
 - Plugins (dashboard toggles, `GET/POST /api/plugins`): agent skills (Ponytail, Caveman, RTK) prepended to the `system` prompt of every proxied request, in both dialects, with a variant selector. Loop Guard (on/off) appends a `[ROUTER NOTE]` correction to the last message when the history repeats a tool call or text loop. Circuit Breaker is a switch too (default on, same behaviour as before).
 
@@ -80,7 +80,7 @@ Measured with `bash test/footprint.sh`: isolated instance, mock upstream, 600 st
 | GET    | `/api/providers`       | `{items:[ProviderRow]}` with `api_key` masked (`sk-a...wxyz`, `****` if 8 chars or less) |
 | POST   | `/api/providers`       | `ProviderRow` (omit `id` to create). Blank `api_key` on update keeps the stored key. `base_url` trailing `/` stripped; `/v1`..`/v4` suffix not doubled. `dialect` `openai`\|`anthropic`, `auth_header` `bearer`\|`x-api-key`, `models` JSON array. |
 | DELETE | `/api/providers`       | `{"id"}`                                                                               |
-| GET/POST/DELETE | `/api/keys`, `/api/combos` | same shape (`KeyRow`, `ComboRow`); key auto-generated when blank; `/api/keys` POST updates `name`/`acl`/`is_active` on existing `id` |
+| GET/POST/DELETE | `/api/keys`, `/api/combos` | same shape (`KeyRow`, `ComboRow`); key auto-generated when blank; `/api/keys` POST updates `name`/`acl`/`is_active`/`max_tokens`/`expires_at` on existing `id` (blank `key` keeps the stored one); `GET /api/keys` adds `used: {id: tokens this month}` |
 | GET    | `/api/usage?page=N`    | `{days, months:[{scope,value:JSON{p,c,n}}], recent:[UsageRow], total, page}`. Daily and monthly (12) aggregates are permanent; `recent` keeps the last 1000 requests, 25 per page (`api_key` masked, `status` `ok` or `upstream <code>`) |
 
 Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`, `/v1/models`. `/v1/responses` answers 501. When several providers list the same model, pin one with `Name/model` (exact provider name, e.g. `OpenRouter/glm-5.4`); the prefix is stripped before upstream and bare names keep the default route. Anthropic SDK: pass the key as `auth_token`, not `api_key` (the SDK puts `api_key` in `x-api-key`, which the gateway does not read).
@@ -89,8 +89,8 @@ Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`
 
 ```
 blood check
-blood test         # 54 unit (47 root + 7 site: auth, json, stream, translate, xlate, plugins, gateway; incl. property tests)
-bash test/e2e.sh   # everything: smoke (93 checks), dashboard ui.ts / ui-plugins.ts on the seeded db, ui6.ts on a fresh db, via headless chrome CDP
+blood test         # 56 unit (49 root + 7 site: auth, json, stream, translate, xlate, plugins, gateway; incl. property tests)
+bash test/e2e.sh   # everything: smoke (109 checks), dashboard ui.ts / ui-plugins.ts on the seeded db, ui6.ts on a fresh db, via headless chrome CDP
 bash test/footprint.sh  # heap idle/peak/after under 600 streamed requests at 50 concurrency (isolated instance)
 ```
 
@@ -114,4 +114,4 @@ MIT, see [LICENSE](LICENSE). Website: <https://bloodrouter.pages.dev> (source in
 
 ## Not built
 
-Images/audio, round-robin combos, cost tracking, per-IP login limit (limiter is global, `http.RequestMeta` exposes no peer addr), dashboard as a blood-web app (it is one hand-written JS string in `ui.blood`; only the marketing site uses blood-web).
+Images/audio, USD cost tracking (per-key token budgets and expiry are built; `usage_history.cost` stays 0 as no price table exists), per-IP login limit (limiter is global, `http.RequestMeta` exposes no peer addr), dashboard as a blood-web app (it is one hand-written JS string in `ui.blood`; only the marketing site uses blood-web).

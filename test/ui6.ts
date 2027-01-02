@@ -186,6 +186,15 @@ try {
   chk("keys: toggle opens form, focuses name", await evaljs("!document.getElementById('kform-wrap').hidden && document.activeElement?.name==='name'"));
   await evaljs(`document.querySelector('[data-toggle=key]').click()`); await sleep(200);
   chk("keys: toggle closes form", await evaljs("document.getElementById('kform-wrap').hidden && document.querySelector('[data-toggle=key]').getAttribute('aria-expanded')==='false'"));
+  await fetch(`${base}/api/keys`, { method: "POST", headers: { cookie: await cookie(), "content-type": "application/json" }, body: JSON.stringify({ name: "e2e-limit", max_tokens: 1000, expires_at: "2099-01-01T00:00" }) });
+  await go("home"); await go("keys");   // same-hash go() does not re-render; leave and come back like a user
+  const limRow: string = String(await evaljs("(()=>{const tr=[...document.querySelectorAll('tr')].find(t=>t.innerText.includes('e2e-limit'));return (tr?tr.innerText:'NO ROW').replace(/\\s+/g,' ')})()"));
+  chk("keys: Limit column shows 0 / 1,000 and expiry for the limited key", /0 \/ 1,?000/.test(limRow) && limRow.includes("2099-01-01 00:00"), limRow);
+  await evaljs(`(()=>{const tr=[...document.querySelectorAll('tr')].find(t=>t.innerText.includes('e2e-limit'));tr.querySelector('[data-edit=keys]').click()})()`); await sleep(300);
+  const kform: any = await evaljs("(()=>{const f=document.querySelector('form[data-on=key]');return {wrap:!document.getElementById('kform-wrap').hidden,id:f.elements.id.value,name:f.elements.name.value,mt:f.elements.max_tokens.value,exp:f.elements.expires_at.value,h:document.getElementById('kform-h').textContent}})()");
+  chk("keys: Edit prefills the limit + expiry fields, form title switches", kform.wrap && kform.id.startsWith("key-") && kform.name === "e2e-limit" && kform.mt === "1000" && kform.exp === "2099-01-01T00:00" && kform.h === "Edit key", JSON.stringify(kform));
+  await evaljs(`(()=>{const f=document.querySelector('form[data-on=key]');f.elements.max_tokens.value='0';f.requestSubmit()})()`); await sleep(500);
+  chk("keys: Edit saved (limit removed in list)", await evaljs("(()=>{const tr=[...document.querySelectorAll('tr')].find(t=>t.innerText.includes('e2e-limit'));return !!tr && tr.innerText.includes('unlimited')})()"));
   await go("combos");
   chk("combo form starts hidden after fresh nav", await evaljs("document.getElementById('cform-wrap').hidden"));
   await evaljs(`document.querySelector('[data-edit=combos][data-id="${c.id}"]').click()`); await sleep(300);

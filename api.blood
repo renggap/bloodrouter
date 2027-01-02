@@ -10,7 +10,7 @@ pub struct IdResp { ok: bool, id: str }
 pub struct ProviderList { items: Vec<ProviderRow>, health: std.Map<str, str> }
 
 @derive(std.Json)
-pub struct KeyList { items: Vec<KeyRow> }
+pub struct KeyList { items: Vec<KeyRow>, used: std.Map<str, str> }   // used[id] = tokens used this calendar month
 
 @derive(std.Json)
 pub struct ComboList { items: Vec<ComboRow> }
@@ -155,7 +155,7 @@ pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { s
             }
             return http.Response.json(200u16, ProviderList { items: masked, health })
         }
-        if res == 1u32 { return http.Response.json(200u16, KeyList { items: keys_list()? }) }
+        if res == 1u32 { return http.Response.json(200u16, key_list()?) }
         return http.Response.json(200u16, ComboList { items: combos_list()? })
     }
     if m == .Delete {
@@ -206,7 +206,17 @@ pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { s
                 r.id = "key-${random_hex(6u64)?}"
                 if r.key == "" { r.key = "br-${random_hex(16u64)?}" }
                 r.created_at = now.clone()
+            } else {
+                match key_get(r.id.clone())? {
+                    .Some(prev) => {
+                        r.created_at = prev.created_at
+                        if r.key == "" { r.key = prev.key }
+                    },
+                    .None => (),
+                }
             }
+            if r.max_tokens < 0i64 { return json_err(400u16, "max_tokens must be 0 (unlimited) or a positive monthly token budget") }
+            if r.expires_at != "" && !is_iso_ts(r.expires_at) { return json_err(400u16, "expires_at must be an ISO 8601 timestamp or empty") }
             key_save(move r.clone())?
             return http.Response.json(200u16, IdResp { ok: true, id: r.id })
         }
@@ -236,4 +246,13 @@ pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { s
 
 fn combo_created_at(id: str) -> str needs { sql.Db } fails { sql.Error } {
     match combo_get(id)? { .Some(c) => c.created_at, .None => "" }
+}
+
+// Keys with this month's token use per id, for the dashboard's Limit column.
+fn key_list() -> KeyList needs { sql.Db } fails { sql.Error } {
+    let items = keys_list()?
+    let since = "${now_iso()?[0..7]}-01"
+    let used: std.Map<str, str> = []
+    for k in items { used.insert(k.id.clone(), "${key_usage_tokens(k.id, since)?}") }
+    KeyList { items, used }
 }

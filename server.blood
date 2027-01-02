@@ -319,9 +319,12 @@ pub layer Api: http.Exchange needs {
 // status 0 = upstream never answered (transport failure) or client gone mid-stream -> breaker failure
 fn log_usage(flight: u64) needs { Xlate, Breaker, sql.Db, ComboSteps } fails { sql.Error } {
     ComboSteps.drop(flight)
-    let (r, brk, status) = match Xlate.finish(flight) { .Some(r) => r, .None => return }
+    let (r, brk, status, key_id) = match Xlate.finish(flight) { .Some(r) => r, .None => return }
     Breaker.record(brk, status > 0u16 && status < 500u16)
+    // per-key budget counter (the history row only has the masked key); 0-token rows still count as a request
+    let (day, p, c) = (r.timestamp[0..10].clone(), r.prompt_tokens, r.completion_tokens)
     let _ = usage_add(move r)?
+    if key_id != "" { key_usage_bump_day(key_id, day, 1i64, p, c)? }
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, sql.Error, http.RouteConflict, std.os.Errno } {

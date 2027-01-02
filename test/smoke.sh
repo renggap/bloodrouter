@@ -117,6 +117,25 @@ K2=$(curl -s -b $J $B/api/keys | sed 's/.*"key":"\(br-[a-f0-9]*\)","name":"k2".*
 curl -s -H "Authorization: Bearer $K2" -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-1","messages":[{"role":"user","content":"hi"}]}' | chk "new key works" '"content":"hello from mock-1"'
 curl -s -b $J -H 'content-type: application/json' -X DELETE $B/api/keys -d '{"id":"'$(sed 's/.*"id":"\([^"]*\)".*/\1/' $OUT/k2.json)'"}' | chk "key delete" '"ok":true'
 curl -s -H "Authorization: Bearer $K2" -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-1","messages":[{"role":"user","content":"hi"}]}' | chk "deleted key -> 401" 'invalid API key'
+echo "--- key limits + expiry"; curl -s -b $J -H 'content-type: application/json' $B/api/keys -d '{"name":"klim","max_tokens":7}' > $OUT/klim.json
+chk "key create with max_tokens" '"ok":true,"id":"key-' < $OUT/klim.json
+KL=$(sed 's/.*"id":"\([^"]*\)".*/\1/' $OUT/klim.json); KLKEY=$(curl -s -b $J $B/api/keys | sed 's/.*"key":"\(br-[a-f0-9]*\)","name":"klim".*/\1/')
+curl -s -H "Authorization: Bearer $KLKEY" -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-1","messages":[{"role":"user","content":"hi"}]}' | chk "limited key: 1st request ok (7 of 7 tokens)" '"content":"hello from mock-1"'
+curl -s -D $OUT/klim.h -H "Authorization: Bearer $KLKEY" -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-1","messages":[{"role":"user","content":"hi"}]}' > $OUT/klim429.txt
+grep -qi '^HTTP/[^ ]* 429' $OUT/klim.h && { echo "ok   limited key: over budget -> 429"; pass=$((pass+1)); } || { echo "FAIL over budget status"; head -3 $OUT/klim.h; fail=$((fail+1)); }
+grep -qi '^retry-after: [0-9]' $OUT/klim.h && { echo "ok   limited key: Retry-After until the 1st"; pass=$((pass+1)); } || { echo "FAIL no Retry-After"; fail=$((fail+1)); }
+chk "limited key: 429 body names the limit" 'monthly limit of 7 tokens (7 used)' < $OUT/klim429.txt
+curl -s -b $J $B/api/keys | chk "key list carries per-key monthly used" '"'$KL'":"7"'
+curl -s -b $J -H 'content-type: application/json' $B/api/keys -d '{"id":"'$KL'","name":"klim","max_tokens":0}' | chk "key update: limit removed" '"ok":true,"id":"'$KL'"'
+curl -s -H "Authorization: Bearer $KLKEY" -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-1","messages":[{"role":"user","content":"hi"}]}' | chk "unlimited again -> ok" '"content":"hello from mock-1"'
+curl -s -b $J $B/api/keys -d '{"id":"'$KL'","name":"klim","expires_at":"2000-01-01T00:00"}' | chk "key update: expiry set" '"ok":true'
+curl -s -H "Authorization: Bearer $KLKEY" -H 'content-type: application/json' $B/v1/chat/completions -d '{"model":"mock-1","messages":[{"role":"user","content":"hi"}]}' | chk "expired key -> 401" '"error":"API key klim expired at 2000-01-01T00:00"'
+curl -s -b $J $B/api/keys | sed 's/.*"key":"\(br-[a-f0-9]*\)","name":"klim".*/\1/' | chk "key update with blank key keeps the stored key" "$KLKEY"
+curl -s -b $J -H 'content-type: application/json' $B/api/keys -d '{"id":"'$KL'","name":"klim","expires_at":""}' | chk "key update: expiry cleared" '"ok":true'
+curl -s -H "Authorization: Bearer $KLKEY" $B/v1/models | chk "limited key still lists models (gate is chat/messages only)" '"id":"mock-1"'
+curl -s -b $J -H 'content-type: application/json' $B/api/keys -d '{"name":"bad","max_tokens":-1}' | chk "negative max_tokens -> 400" 'max_tokens must be 0 (unlimited)'
+curl -s -b $J -H 'content-type: application/json' $B/api/keys -d '{"name":"bad","expires_at":"tomorrow"}' | chk "bad expires_at -> 400" 'expires_at must be an ISO 8601 timestamp'
+curl -s -b $J -H 'content-type: application/json' -X DELETE $B/api/keys -d '{"id":"'$KL'"}' | chk "key delete (limited)" '"ok":true'
 curl -s -b $J -H 'content-type: application/json' $B/api/combos -d '{"name":"c2","models":[{"providerId":"prov-mock","model":"mock-1"}]}' | chk "combo create" '"ok":true,"id":"combo-'
 curl -s -b $J $B/api/combos | chk "combo list" '"name":"c2","kind":"fallback","models":[{"providerId":"prov-mock","model":"mock-1"}]'
 curl -s -b $J -H 'content-type: application/json' $B/api/combos -d '{"name":"bad","kind":"random","models":[]}' | chk "combo bad kind -> 400" '"error":"kind must be fallback, round-robin or weighted"'

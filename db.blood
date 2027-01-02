@@ -27,6 +27,8 @@ pub struct KeyRow {
     pub name: str = ""
     @std.Json(raw: true) pub acl: str = "{}"   // JSON {providers, combos, kinds}
     pub is_active: i64 = 1i64
+    pub max_tokens: i64 = 0i64         // token budget per calendar month (prompt + completion); 0 = unlimited
+    pub expires_at: str = ""           // ISO 8601, '' = never; an expired key gets 401
     pub created_at: str = ""
 }
 
@@ -111,6 +113,19 @@ GROUP BY day;",
 UPDATE usage_daily SET data = json_object('p', COALESCE(json_extract(data, '$.p'), 0), 'c', COALESCE(json_extract(data, '$.c'), 0), 'n', COALESCE(json_extract(data, '$.n'), 0))
 WHERE json_extract(data, '$.p') IS NULL OR json_extract(data, '$.c') IS NULL OR json_extract(data, '$.n') IS NULL;",
         },
+        .{
+            // per-key token budgets. usage_history rows only carry the masked key, so the per-key counter is its own
+            // permanent aggregate (usage_daily shape, keyed by key + day) bumped from the flight's key id.
+            version: 4i64,
+            name: "004_key_limits",
+            up: "
+ALTER TABLE api_keys ADD COLUMN max_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE api_keys ADD COLUMN expires_at TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS key_usage_daily (
+  key_id TEXT NOT NULL, date_key TEXT NOT NULL, data TEXT NOT NULL,
+  PRIMARY KEY (key_id, date_key));
+",
+        },
     ]
 }
 
@@ -187,16 +202,42 @@ pub fn key_get_by_key(key: str) -> Option<KeyRow> needs { sql.Db } fails { sql.E
     sql.query_opt<KeyRow>("SELECT * FROM api_keys WHERE key = ? AND is_active = 1", [sql.text(key)])?
 }
 
+pub fn key_get(id: str) -> Option<KeyRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<KeyRow>("SELECT * FROM api_keys WHERE id = ?", [sql.text(id)])?
+}
+
 pub fn key_save(move r: KeyRow) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec(
-        "INSERT INTO api_keys (id, key, name, acl, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET name=excluded.name, acl=excluded.acl, is_active=excluded.is_active",
-        [sql.text(r.id), sql.text(r.key), sql.text(r.name), sql.text(r.acl), sql.int(r.is_active), sql.text(r.created_at)],
+        "INSERT INTO api_keys (id, key, name, acl, is_active, max_tokens, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name, acl=excluded.acl, is_active=excluded.is_active, max_tokens=excluded.max_tokens, expires_at=excluded.expires_at",
+        [sql.text(r.id), sql.text(r.key), sql.text(r.name), sql.text(r.acl), sql.int(r.is_active), sql.int(r.max_tokens), sql.text(r.expires_at), sql.text(r.created_at)],
     )?
 }
 
 pub fn key_delete(id: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("DELETE FROM api_keys WHERE id = ?", [sql.text(id)])?
+}
+
+// ---- per-key usage (key_usage_daily: one row per key per day, data = json {p, c, n}; permanent like usage_daily) ----
+
+// Add (rows, prompt, completion) to one key's day. Called from log_usage with the flight's key id.
+pub fn key_usage_bump_day(key_id: str, day: str, n: i64, p: i64, c: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO key_usage_daily (key_id, date_key, data) VALUES (?, ?, json_object('p', ?, 'c', ?, 'n', ?))
+         ON CONFLICT(key_id, date_key) DO UPDATE SET data = json_object('p', COALESCE(json_extract(key_usage_daily.data, '$.p'), 0) + ?, 'c', COALESCE(json_extract(key_usage_daily.data, '$.c'), 0) + ?, 'n', COALESCE(json_extract(key_usage_daily.data, '$.n'), 0) + ?)",
+        [sql.text(key_id), sql.text(day), sql.int(p), sql.int(c), sql.int(n), sql.int(p), sql.int(c), sql.int(n)],
+    )?
+}
+
+// Tokens (prompt + completion) one key used on days >= since_day (YYYY-MM-DD; '' = lifetime). 0 for unknown keys.
+pub fn key_usage_tokens(key_id: str, since_day: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<KvRow>(
+        "SELECT 'n' AS scope, 'n' AS key, CAST(COALESCE(SUM(COALESCE(json_extract(data, '$.p'), 0) + COALESCE(json_extract(data, '$.c'), 0)), 0) AS TEXT) AS value
+         FROM key_usage_daily WHERE key_id = ? AND date_key >= ?",
+        [sql.text(key_id), sql.text(since_day)],
+    )?
+    if rows.len() == 0u64 { return 0i64 }
+    std.num.parse_i64(rows[0].value) ?? 0i64
 }
 
 // ---- combos ----
@@ -275,4 +316,3 @@ pub fn usage_totals_by_month(months: i64) -> Vec<KvRow> needs { sql.Db } fails {
         [sql.int(months)],
     )?
 }
-

@@ -288,6 +288,12 @@ pub fn gateway(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs 
     }
     if kr is .None { return .Reply(json_err(401u16, "invalid API key")) }
     let k = if kr is .Some(v) { v } else { return .Reply(json_err(401u16, "invalid API key")) }
+    if rid == R_V1_CHAT || rid == R_V1_MESSAGES || rid == R_V1_RESPONSES {
+        match key_gate(k.clone(), now_iso()?)? {
+            .Some(reply) => return .Reply(reply),
+            .None => (),
+        }
+    }
     if rid == R_V1_MODELS {
         return .Reply(http.Response.json(200u16, models_response()?))
     }
@@ -319,10 +325,10 @@ pub fn gateway(meta: http.RequestMeta, req: http.Request) -> http.Outcome needs 
     let flight = http.FlightId.new(meta.request_id).raw()
     Xlate.begin(flight, dir_of(prov.dialect, client_dialect), stream, std.time.wall_ns() / 1_000_000_000i64, try { usage_row(key, k.name, model, rid, prov.clone())? } catch {
         _ => return .Reply(json_err(500u16, "internal error")),
-    }, prov.id.clone())
+    }, prov.id.clone(), k.id.clone())
     // Combo: remember the remaining steps so ComboLane can retry when this upstream fails (5xx / dial error).
     if combo_name != "" {
-        let done = combo_steps_after(combo_name, prov.id.clone(), up_model.clone(), model, rid, client_dialect, stream, key, k.name, acl.clone())?
+        let done = combo_steps_after(combo_name, prov.id.clone(), up_model.clone(), model, rid, client_dialect, stream, key, k.name, k.id.clone(), acl.clone())?
         if done.len() > 0u64 { ComboSteps.set(flight, done, std.slice.to_vec(std.bytes.of_str(jencode(parsed)).view_of())) }
     }
     .Pipe { upstream: up, flight: http.FlightId.new(meta.request_id) }
@@ -339,6 +345,57 @@ fn usage_row(key: str, key_name: str, model: str, rid: u32, move p: ProviderRow)
     }
 }
 
+// Key budget gate, checked before any upstream call so an over-budget key costs nothing (one in-flight request
+// may still overshoot). Expiry -> 401, monthly token budget -> 429 with Retry-After until the 1st of next month
+// (UTC, same clock as the day keys). None = allowed.
+fn key_gate(k: KeyRow, now: str) -> Option<http.Response> needs { sql.Db } fails { sql.Error } {
+    if k.expires_at != "" && now >= k.expires_at {
+        return .Some(json_err(401u16, "API key ${k.name} expired at ${k.expires_at}"))
+    }
+    if k.max_tokens <= 0i64 { return .None }
+    let used = key_usage_tokens(k.id, "${now[0..7]}-01")?
+    if used < k.max_tokens { return .None }
+    let secs = seconds_until_month_end(now)
+    let r = json_err(429u16, "API key ${k.name} reached its monthly limit of ${k.max_tokens} tokens (${used} used); resets on the 1st")
+    if secs > 0i64 { .Some(r.with_header("Retry-After", "${secs}")) } else { .Some(r) }
+}
+
+// Whole seconds from `now` (YYYY-MM-DDTHH:MM:SS(.fff)Z) to the next month start; 0 when unparseable (header omitted).
+fn seconds_until_month_end(now: str) -> i64 {
+    if now.len() < 19u64 { return 0i64 }
+    let y = std.num.parse_i64(now[0..4]) ?? 0i64
+    let mo = std.num.parse_i64(now[5..7]) ?? 1i64
+    let d = std.num.parse_i64(now[8..10]) ?? 1i64
+    let h = std.num.parse_i64(now[11..13]) ?? 0i64
+    let mi = std.num.parse_i64(now[14..16]) ?? 0i64
+    let s = std.num.parse_i64(now[17..19]) ?? 0i64
+    let dim = month_days(y, mo)
+    if y == 0i64 || mo < 1i64 || mo > 12i64 || d < 1i64 || d > dim { return 0i64 }
+    (dim - d) * 86400i64 + (23i64 - h) * 3600i64 + (59i64 - mi) * 60i64 + (60i64 - s)
+}
+
+fn month_days(y: i64, mo: i64) -> i64 {
+    if mo == 2i64 { return if (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64 { 29i64 } else { 28i64 } }
+    if mo == 4i64 || mo == 6i64 || mo == 9i64 || mo == 11i64 { 30i64 } else { 31i64 }
+}
+
+// `YYYY-MM-DDTHH:MM` (datetime-local), optionally with seconds/fraction/Z. Gate compares strings against
+// now_iso() (YYYY-MM-DDTHH:MM:SS.sssZ), which orders correctly for any of these prefixes.
+pub fn is_iso_ts(s: str) -> bool {
+    if s.len() != 16u64 && s.len() < 19u64 { return false }
+    if s[4..5] != "-" || s[7..8] != "-" || s[10..11] != "T" || s[13..14] != ":" { return false }
+    let y = std.num.parse_i64(s[0..4]) ?? return false
+    let mo = std.num.parse_i64(s[5..7]) ?? return false
+    let d = std.num.parse_i64(s[8..10]) ?? return false
+    let h = std.num.parse_i64(s[11..13]) ?? return false
+    let mi = std.num.parse_i64(s[14..16]) ?? return false
+    if mo < 1i64 || mo > 12i64 || d < 1i64 || d > month_days(y, mo) { return false }
+    if s.len() == 16u64 { return h <= 23i64 && mi <= 59i64 }
+    if s[16..17] != ":" { return false }
+    let sec = std.num.parse_i64(s[17..19]) ?? return false
+    h <= 23i64 && mi <= 59i64 && sec <= 59i64
+}
+
 // Cross-dialect: translate the request body here; the response is translated per-flight in Xlate
 // (server.blood pipe_chunk). Same-dialect passes bytes through; Xlate still tracks usage tokens.
 fn build_upstream(move p: ProviderRow, up_model: str, model: str, client_dialect: str, rid: u32, move parsed: std.json.Value, stream: bool) -> http.ClientRequest {
@@ -352,7 +409,7 @@ fn build_upstream(move p: ProviderRow, up_model: str, model: str, client_dialect
 }
 
 // Steps of combo `name` after (prov_id, up_model), in order. Skips providers the key's ACL forbids.
-fn combo_steps_after(name: str, prov_id: str, up_model: str, model: str, rid: u32, client_dialect: str, stream: bool, key: str, key_name: str, acl: Acl) -> Vec<ComboStep> needs { sql.Db } fails { sql.Error } {
+fn combo_steps_after(name: str, prov_id: str, up_model: str, model: str, rid: u32, client_dialect: str, stream: bool, key: str, key_name: str, key_id: str, acl: Acl) -> Vec<ComboStep> needs { sql.Db } fails { sql.Error } {
     let out: Vec<ComboStep> = []
     let c = match combo_get_by_name(name)? { .Some(c) => c, .None => return out }
     let seen = false
@@ -363,7 +420,7 @@ fn combo_steps_after(name: str, prov_id: str, up_model: str, model: str, rid: u3
         }
         let p = match provider_get(e.provider_id.clone())? { .Some(p) => p, .None => continue }
         if !acl_allows(acl.clone(), p.id, name, "llm") { continue }
-        out.push(ComboStep { prov: p, up_model: e.model.clone(), model: model.clone(), rid, client_dialect: client_dialect.clone(), stream, key: key.clone(), key_name: key_name.clone(), combo: name.clone() })
+        out.push(ComboStep { prov: p, up_model: e.model.clone(), model: model.clone(), rid, client_dialect: client_dialect.clone(), stream, key: key.clone(), key_name: key_name.clone(), key_id: key_id.clone(), combo: name.clone() })
     }
     out
 }
@@ -372,7 +429,7 @@ fn combo_steps_after(name: str, prov_id: str, up_model: str, model: str, rid: u3
 // ponytail: whole request body copied per combo flight and kept until the flight ends; fine at dashboard
 // scale (bodies are small, flights short). If long combo streams with huge prompts hurt, store only the
 // translated per-step bodies or spill to a temp file.
-pub struct ComboStep { pub prov: ProviderRow, pub up_model: str, pub model: str, pub rid: u32, pub client_dialect: str, pub stream: bool, pub key: str, pub key_name: str, pub combo: str }
+pub struct ComboStep { pub prov: ProviderRow, pub up_model: str, pub model: str, pub rid: u32, pub client_dialect: str, pub stream: bool, pub key: str, pub key_name: str, pub key_id: str, pub combo: str }
 
 pub shareable service ComboSteps {
     fn set(flight: u64, move steps: Vec<ComboStep>, move body: Vec<u8>)
@@ -478,7 +535,7 @@ fn combo_advance(flight: u64) -> Option<http.ClientRequest> needs { ComboSteps, 
     let row = try { usage_row(s.key.clone(), s.key_name.clone(), s.model.clone(), s.rid, s.prov.clone())? } catch {
         _ => return .None,
     }
-    Xlate.retarget(flight, dir_of(s.prov.dialect, s.client_dialect), std.time.wall_ns() / 1_000_000_000i64, row, s.prov.id.clone())
+    Xlate.retarget(flight, dir_of(s.prov.dialect, s.client_dialect), std.time.wall_ns() / 1_000_000_000i64, row, s.prov.id.clone(), s.key_id.clone())
     .Some(build_upstream(s.prov.clone(), s.up_model.clone(), s.model.clone(), s.client_dialect.clone(), s.rid, jparse(body.view_of()), s.stream))
 }
 
@@ -535,6 +592,30 @@ test "breaker_state: ok / failing / open" {
     assert(breaker_state(2i64, 0i64, 100i64) == "failing")
     assert(breaker_state(3i64, 200i64, 100i64) == "open")
     assert(breaker_state(3i64, 100i64, 100i64) == "failing")
+}
+
+test "seconds_until_month_end: end of month, leap Feb, 30-day month, garbage -> 0" {
+    assert(seconds_until_month_end("2026-01-31T23:59:59.000Z") == 1i64)
+    assert(seconds_until_month_end("2026-01-31T00:00:00.000Z") == 86400i64)
+    assert(seconds_until_month_end("2026-01-15T12:30:45.000Z") == 16i64 * 86400i64 + 11i64 * 3600i64 + 29i64 * 60i64 + 15i64)
+    assert(seconds_until_month_end("2028-02-28T23:59:59.000Z") == 86401i64) // 2028 leap: Feb 29 exists
+    assert(seconds_until_month_end("2026-02-28T23:59:59.000Z") == 1i64)      // 2026 not leap
+    assert(seconds_until_month_end("2026-04-30T23:59:59.000Z") == 1i64)
+    assert(seconds_until_month_end("2026-12-31T23:59:59.000Z") == 1i64)
+    assert(seconds_until_month_end("2026-02-30T00:00:00.000Z") == 0i64)      // no such day
+    assert(seconds_until_month_end("garbage") == 0i64)
+    assert(month_days(2000i64, 2i64) == 29i64 && month_days(1900i64, 2i64) == 28i64 && month_days(2026i64, 2i64) == 28i64)
+}
+
+test "is_iso_ts: datetime-local, with seconds, with Z; rejects bad month/day/hour and short strings" {
+    assert(is_iso_ts("2026-03-01T00:00"))
+    assert(is_iso_ts("2026-03-01T00:00:00"))
+    assert(is_iso_ts("2026-03-01T00:00:00.000Z"))
+    assert(!is_iso_ts("2026-13-01T00:00"))
+    assert(!is_iso_ts("2026-02-30T00:00"))
+    assert(!is_iso_ts("2026-03-01T24:00"))
+    assert(!is_iso_ts("2026-03-01"))
+    assert(!is_iso_ts("tomorrow"))
 }
 
 test "split_pin: Name/model, bare, leading slash" {

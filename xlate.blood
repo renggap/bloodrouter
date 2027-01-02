@@ -16,29 +16,30 @@ pub struct Flight {
     body: Vec<u8>,
     out: Vec<u8>,
     row: UsageRow,
+    pub key_id: str, // api_keys.id of the requesting key (the row only has the masked key); survives retarget
     pub status: u16,
     pub brk: str,   // breaker key = provider id
 }
 
 pub shareable service Xlate {
-    fn begin(flight: u64, move dir: Dir, stream: bool, created: i64, move row: UsageRow, brk: str)
+    fn begin(flight: u64, move dir: Dir, stream: bool, created: i64, move row: UsageRow, brk: str, move key_id: str)
     fn has(flight: u64) -> bool
     fn is_stream(flight: u64) -> bool
     fn set_status(flight: u64, status: u16)
     // Combo fallback: re-point the flight at the next step (fresh translator state, that step's usage row + breaker key).
-    fn retarget(flight: u64, move dir: Dir, created: i64, move row: UsageRow, brk: str)
+    fn retarget(flight: u64, move dir: Dir, created: i64, move row: UsageRow, brk: str, move key_id: str)
     // Breaker key (provider id) of the flight's current step.
     fn brk(flight: u64) -> str
     // Feed upstream bytes; returns bytes to send to client now.
     fn chunk(flight: u64, data: [u8], done: bool) -> Vec<u8>
-    // Remove and return the flight's (usage row with tokens + status filled in, breaker key, http status) for logging.
-    fn finish(flight: u64) -> Option<(UsageRow, str, u16)>
+    // Remove and return the flight's (usage row with tokens + status filled in, breaker key, http status, key id) for logging.
+    fn finish(flight: u64) -> Option<(UsageRow, str, u16, str)>
 }
 
 pub layer Xlate.Live(move st: std.sync.Mutex<std.Map<u64, Flight>>): Xlate {
-    fn begin(flight: u64, move dir: Dir, stream: bool, created: i64, move row: UsageRow, brk: str) {
+    fn begin(flight: u64, move dir: Dir, stream: bool, created: i64, move row: UsageRow, brk: str, move key_id: str) {
         st.with { mut m =>
-            m.insert(flight, Flight { dir, stream, c2o: c2o_new(created), o2c: o2c_new(), pending: "", tail: [], body: [], out: [], row, status: 0u16, brk: brk.clone() })
+            m.insert(flight, Flight { dir, stream, c2o: c2o_new(created), o2c: o2c_new(), pending: "", tail: [], body: [], out: [], row, key_id, status: 0u16, brk: brk.clone() })
         }
     }
     fn has(flight: u64) -> bool {
@@ -55,10 +56,10 @@ pub layer Xlate.Live(move st: std.sync.Mutex<std.Map<u64, Flight>>): Xlate {
             match m.remove(flight) { .None => (), .Some(f) => m.insert(flight, Flight { status, ..f }) }
         }
     }
-    fn retarget(flight: u64, move dir: Dir, created: i64, move row: UsageRow, brk: str) {
+    fn retarget(flight: u64, move dir: Dir, created: i64, move row: UsageRow, brk: str, move key_id: str) {
         st.with { mut m =>
             let stream = match m.get_view(flight) { .Some(f) => f.stream, .None => return }
-            m.insert(flight, Flight { dir, stream, c2o: c2o_new(created), o2c: o2c_new(), pending: "", tail: [], body: [], out: [], row, status: 0u16, brk: brk.clone() })
+            m.insert(flight, Flight { dir, stream, c2o: c2o_new(created), o2c: o2c_new(), pending: "", tail: [], body: [], out: [], row, key_id, status: 0u16, brk: brk.clone() })
         }
     }
     fn brk(flight: u64) -> str {
@@ -72,13 +73,13 @@ pub layer Xlate.Live(move st: std.sync.Mutex<std.Map<u64, Flight>>): Xlate {
             xlate_chunk(mut m, flight, data, done)
         }
     }
-    fn finish(flight: u64) -> Option<(UsageRow, str, u16)> {
+    fn finish(flight: u64) -> Option<(UsageRow, str, u16, str)> {
         st.with { mut m =>
             match m.remove(flight) {
                 .None => .None,
                 .Some(f) => {
                     let (pt, ct) = xlate_tokens(f.clone())
-                    .Some((UsageRow { prompt_tokens: pt, completion_tokens: ct, status: status_str(f.status), ..move f.row }, f.brk, f.status))
+                    .Some((UsageRow { prompt_tokens: pt, completion_tokens: ct, status: status_str(f.status), ..move f.row }, f.brk, f.status, f.key_id))
                 },
             }
         }
@@ -170,7 +171,7 @@ fn xlate_stream(move f: Flight, data: [u8], done: bool) -> Flight {
     let buf = "${f.pending}${text}"
     let (lines, rest) = sse_data_lines(buf)
     // Destructure once: the checker rejects `..move f` after a field was moved out of `f` in an else-branch.
-    let Flight { dir, stream, c2o, o2c, pending: _, tail, body, row, status, brk, out: _ } = move f
+    let Flight { dir, stream, c2o, o2c, pending: _, tail, body, row, key_id, status, brk, out: _ } = move f
     if dir is .O2C {
         let (o2c, out) = o2c_lines(o2c, lines, [])
         // Upstream ended without a terminal event: close the client stream anyway.
@@ -181,7 +182,7 @@ fn xlate_stream(move f: Flight, data: [u8], done: bool) -> Flight {
             out.push_bytes(std.bytes.of_str(txt).view_of())
             (o2c, out)
         } else { (o2c, out) }
-        Flight { dir, stream, c2o, o2c, pending: rest.clone(), tail, body, row, status, brk, out }
+        Flight { dir, stream, c2o, o2c, pending: rest.clone(), tail, body, row, key_id, status, brk, out }
     } else {
         let (c2o, out) = c2o_lines(c2o, lines, [])
         // Upstream ended without a terminal event: close the client stream anyway (flush, then message_stop).
@@ -195,7 +196,7 @@ fn xlate_stream(move f: Flight, data: [u8], done: bool) -> Flight {
             out.push_bytes(std.bytes.of_str(c2o_finish(c2o.clone())).view_of())
             (C2OState { done: true, ..c2o }, out)
         } else { (c2o, out) }
-        Flight { dir, stream, c2o, o2c, pending: rest.clone(), tail, body, row, status, brk, out }
+        Flight { dir, stream, c2o, o2c, pending: rest.clone(), tail, body, row, key_id, status, brk, out }
     }
 }
 
@@ -279,8 +280,8 @@ fn xlate_body(move f: Flight, data: [u8], done: bool) -> Flight {
     Flight { out: std.bytes.of_str(jencode(out)), ..f }
 }
 
-fn got(move o: Option<(UsageRow, str, u16)>) -> (UsageRow, str, u16) needs { std.test.Asserts } {
-    match o { .Some(r) => r, .None => { std.test.fail_msg("no row"); (row(), "", 0u16) } }
+fn got(move o: Option<(UsageRow, str, u16, str)>) -> (UsageRow, str, u16, str) needs { std.test.Asserts } {
+    match o { .Some(r) => r, .None => { std.test.fail_msg("no row"); (row(), "", 0u16, "") } }
 }
 
 fn row() -> UsageRow {
@@ -290,20 +291,21 @@ fn row() -> UsageRow {
 test "xlate passthrough counts tokens" {
     let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
     provide { Xlate.Live(move st) } {
-        Xlate.begin(7u64, .Pass, false, 100i64, row(), "prov")
+        Xlate.begin(7u64, .Pass, false, 100i64, row(), "prov", "k1")
         let out = Xlate.chunk(7u64, std.bytes.of_str("{\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2}}"), true)
         assert std.text.from_utf8_lossy(out.view_of()).contains("prompt_tokens")
         Xlate.set_status(7u64, 200u16)
-        let (r, _, st) = got(Xlate.finish(7u64))
+        let (r, _, st, kid) = got(Xlate.finish(7u64))
         assert st == 200u16
+        assert kid == "k1"
         assert r.prompt_tokens == 11i64
         assert r.completion_tokens == 2i64
         assert r.status == "ok"
-        Xlate.begin(8u64, .Pass, true, 100i64, row(), "prov")
+        Xlate.begin(8u64, .Pass, true, 100i64, row(), "prov", "k1")
         let a = Xlate.chunk(8u64, std.bytes.of_str("data: {\"choices\":[]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"), true)
         assert std.text.from_utf8_lossy(a.view_of()).contains("[DONE]")
         Xlate.set_status(8u64, 502u16)
-        let (r, _, _) = got(Xlate.finish(8u64))
+        let (r, _, _, _) = got(Xlate.finish(8u64))
         assert r.prompt_tokens == 3i64
         assert r.completion_tokens == 4i64
         assert r.status == "upstream 502"
@@ -318,19 +320,19 @@ test "xlate passthrough: chunking-invariant output + usage, tail capped" {
     let sse = "${sse}data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"
     let bytes = std.bytes.of_str(sse)
     provide { Xlate.Live(move st) } {
-        Xlate.begin(11u64, .Pass, true, 100i64, row(), "prov")
+        Xlate.begin(11u64, .Pass, true, 100i64, row(), "prov", "k1")
         let whole = Xlate.chunk(11u64, bytes.view_of(), true)
-        let (r1, _, _) = got(Xlate.finish(11u64))
+        let (r1, _, _, _) = got(Xlate.finish(11u64))
         // 1-byte chunks, then pseudo-random 1..=37-byte chunks (LCG), each must equal the whole-stream result
-        Xlate.begin(12u64, .Pass, true, 100i64, row(), "prov")
+        Xlate.begin(12u64, .Pass, true, 100i64, row(), "prov", "k1")
         let got_bytes: Vec<u8> = []
         for i in 0u64..bytes.len() { got_bytes.push_bytes(bytes[i..i + 1u64]) }
         let out = Xlate.chunk(12u64, got_bytes.view_of(), true)
         assert std.text.from_utf8_lossy(out.view_of()) == std.text.from_utf8_lossy(whole.view_of())
-        let (r2, _, _) = got(Xlate.finish(12u64))
+        let (r2, _, _, _) = got(Xlate.finish(12u64))
         assert r2.prompt_tokens == r1.prompt_tokens && r2.completion_tokens == r1.completion_tokens
         if r2.prompt_tokens != 3i64 || r2.completion_tokens != 4i64 { std.test.fail_msg("usage lost: ${r2.prompt_tokens}/${r2.completion_tokens}") }
-        Xlate.begin(13u64, .Pass, true, 100i64, row(), "prov")
+        Xlate.begin(13u64, .Pass, true, 100i64, row(), "prov", "k1")
         let seed: u64 = 12345u64
         let pos: u64 = 0u64
         let out: Vec<u8> = []
@@ -342,11 +344,11 @@ test "xlate passthrough: chunking-invariant output + usage, tail capped" {
             pos = pos + n
         }
         assert std.text.from_utf8_lossy(out.view_of()) == std.text.from_utf8_lossy(whole.view_of())
-        let (r3, _, _) = got(Xlate.finish(13u64))
+        let (r3, _, _, _) = got(Xlate.finish(13u64))
         assert r3.prompt_tokens == 3i64 && r3.completion_tokens == 4i64
     }
     // tail cap: feed 1-byte chunks directly through xlate_pass and check the invariant after every chunk
-    let f = Flight { dir: .Pass, stream: true, c2o: c2o_new(1i64), o2c: o2c_new(), pending: "", tail: [], body: [], out: [], row: row(), status: 200u16, brk: "p" }
+    let f = Flight { dir: .Pass, stream: true, c2o: c2o_new(1i64), o2c: o2c_new(), pending: "", tail: [], body: [], out: [], row: row(), key_id: "", status: 200u16, brk: "p" }
     let f = f
     for i in 0u64..(PASS_TAIL * 6u64) {
         f = xlate_pass(f, [65u8])
@@ -358,7 +360,7 @@ test "xlate passthrough: chunking-invariant output + usage, tail capped" {
 test "xlate stream anthropic client" {
     let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
     provide { Xlate.Live(move st) } {
-        Xlate.begin(1u64, .O2C, true, 100i64, row(), "prov")
+        Xlate.begin(1u64, .O2C, true, 100i64, row(), "prov", "k1")
         assert Xlate.has(1u64)
         let out = Xlate.chunk(1u64, std.bytes.of_str("data: {\"auth\":\"x\"}\n\ndata: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"), true)
         let s = std.text.from_utf8_lossy(out.view_of())
@@ -367,7 +369,7 @@ test "xlate stream anthropic client" {
         assert s.contains("\"stop_reason\":\"end_turn\"")
         assert s.ends_with("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
         assert s.contains("\"usage\":{\"input_tokens\":3,\"output_tokens\":4}")
-        let (r, _, _) = got(Xlate.finish(1u64))
+        let (r, _, _, _) = got(Xlate.finish(1u64))
         assert r.prompt_tokens == 3i64 && r.completion_tokens == 4i64
         assert !Xlate.has(1u64)
     }
@@ -376,7 +378,7 @@ test "xlate stream anthropic client" {
 test "xlate o2c split across network chunks" {
     let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
     provide { Xlate.Live(move st) } {
-        Xlate.begin(4u64, .O2C, true, 100i64, row(), "prov")
+        Xlate.begin(4u64, .O2C, true, 100i64, row(), "prov", "k1")
         Xlate.set_status(4u64, 200u16)
         let _ = Xlate.chunk(4u64, std.bytes.of_str("data: {\"auth\":\"x\"}\n\n"), false)
         let a = Xlate.chunk(4u64, std.bytes.of_str("data: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \"},\"finish_reason\":null}]}\n\n"), false)
@@ -384,7 +386,7 @@ test "xlate o2c split across network chunks" {
         let b = Xlate.chunk(4u64, std.bytes.of_str("data: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"chatcmpl-abcdefgh\",\"model\":\"gpt-x\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"), true)
         let s = std.text.from_utf8_lossy(b.view_of())
         if !s.contains("\"usage\":{\"input_tokens\":3,\"output_tokens\":4}") { std.test.fail_msg("E: ${s}") }
-        let (r, _, _) = got(Xlate.finish(4u64))
+        let (r, _, _, _) = got(Xlate.finish(4u64))
         if r.prompt_tokens != 3i64 { std.test.fail_msg("F: ${r.prompt_tokens}") }
     }
 }
@@ -392,7 +394,7 @@ test "xlate o2c split across network chunks" {
 test "xlate chunk split across network chunks" {
     let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
     provide { Xlate.Live(move st) } {
-        Xlate.begin(2u64, .C2O, true, 100i64, row(), "prov")
+        Xlate.begin(2u64, .C2O, true, 100i64, row(), "prov", "k1")
         let a = Xlate.chunk(2u64, std.bytes.of_str("data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":1}}}\n\ndata: {\"type\":\"content_block"), false)
         let sa = std.text.from_utf8_lossy(a.view_of())
         assert sa.contains("chatcmpl-m")
@@ -409,7 +411,7 @@ test "xlate chunk split across network chunks" {
 test "xlate c2o: unterminated last line flushed, then message_stop, in that order" {
     let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
     provide { Xlate.Live(move st) } {
-        Xlate.begin(14u64, .C2O, true, 100i64, row(), "prov")
+        Xlate.begin(14u64, .C2O, true, 100i64, row(), "prov", "k1")
         Xlate.set_status(14u64, 200u16)
         let a = Xlate.chunk(14u64, std.bytes.of_str("data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"), false)
         let b = Xlate.chunk(14u64, std.bytes.of_str("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"tail\"}}"), true)
@@ -426,7 +428,7 @@ test "xlate c2o: unterminated last line flushed, then message_stop, in that orde
 test "xlate non-stream body" {
     let st = std.sync.Mutex.new<std.Map<u64, Flight>>([])
     provide { Xlate.Live(move st) } {
-        Xlate.begin(3u64, .C2O, false, 100i64, row(), "prov")
+        Xlate.begin(3u64, .C2O, false, 100i64, row(), "prov", "k1")
         let a = Xlate.chunk(3u64, std.bytes.of_str("{\"id\":\"msg_1\",\"model\":\"claude-x\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"yo\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}"), true)
         let s = std.text.from_utf8_lossy(a.view_of())
         assert s.contains("\"object\":\"chat.completion\"")
