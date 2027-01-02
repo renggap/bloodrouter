@@ -71,6 +71,8 @@ chk "usage tokens: cross-dialect" '"model":"mock-claude","api_key_name":"test","
 chk "usage status: upstream 500" '"status":"upstream 500"' < $OUT/usage.json
 echo "--- dashboard UI + API"; curl -s $B/ | chk "index html" '<main id=main></main><footer>Built with <a href=https://github.com/anomalyco/blood'
 curl -s $B/ | chk "footer credits + changelog modal" 'JokoUI</a> (MIT).</footer><div class=modal id=cl-modal aria-hidden=true>'
+curl -s $B/logo.svg | chk "logo.svg cropped to the card (no transparent margin)" 'viewBox="8 8 240 240"'
+{ curl -s $B/favicon.ico | cmp -s - assets/favicon.ico && echo same || echo differs; } | chk "favicon.ico served == assets/favicon.ico" same
 J=$OUT/cj; rm -f $J
 curl -s $B/api/providers | chk "unauth -> 401" '"error":"unauthenticated"'
 curl -s -c $J -H 'content-type: application/json' $B/api/setup -d '{"password":"smoke-pass-1"}' | chk "setup" '"ok":true'

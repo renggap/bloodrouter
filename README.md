@@ -90,7 +90,7 @@ Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`
 ```
 blood check
 blood test         # 56 unit (49 root + 7 site: auth, json, stream, translate, xlate, plugins, gateway; incl. property tests)
-bash test/e2e.sh   # everything: smoke (110 checks), dashboard ui.ts / ui-plugins.ts on the seeded db, ui6.ts on a fresh db, via headless chrome CDP
+bash test/e2e.sh   # everything: smoke (112 checks), dashboard ui.ts / ui-plugins.ts on the seeded db, ui6.ts on a fresh db, via headless chrome CDP
 bash test/footprint.sh  # heap idle/peak/after under 600 streamed requests at 50 concurrency (isolated instance)
 ```
 

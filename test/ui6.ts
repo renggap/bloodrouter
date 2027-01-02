@@ -95,7 +95,7 @@ try {
     src.dispatchEvent(new DragEvent('dragend',{bubbles:true,cancelable:true,dataTransfer:dt}));
     await new Promise(r=>setTimeout(r,900));return document.querySelector('#msg')?.textContent||''})()`);
   console.log("toast:", dragRes);
-  chk("toast says Priority updated", String(dragRes).includes("Priority updated"), dragRes);
+  chk("toast says Provider order saved", String(dragRes).includes("Provider order saved"), dragRes);
   const order = (await (await fetch(`${base}/api/providers`, { headers: { cookie: await cookie() } })).json()).items as any[];
   const sorted = [...order].sort((a, b) => b.priority - a.priority).map((x: any) => x.name);
   chk("p3 dragged to top: highest priority", sorted[0] === "p3" && sorted.join(",") === "p3,nl-provider,p2", sorted.join(","));
@@ -115,7 +115,7 @@ try {
   await sleep(150); await mouse("mouseMoved", mc.bx + 2, mc.by + 2); await sleep(80); await mouse("mouseMoved", mc.bx, mc.by); await sleep(150);
   await mouse("mouseReleased", mc.bx, mc.by); await sleep(1000);
   const realToast = await evaljs("document.querySelector('#msg')?.textContent||''");
-  chk("real mouse drag from name cell reorders", String(realToast).includes("Priority updated"), realToast);
+  chk("real mouse drag from name cell reorders", String(realToast).includes("Provider order saved"), realToast);
   const orderReal = (await (await fetch(`${base}/api/providers`, { headers: { cookie: await cookie() } })).json()).items as any[];
   chk("last row landed on top after real drag", [...orderReal].sort((a, b) => b.priority - a.priority)[0].id === lastId && orderReal.find((x: any) => x.id === firstId)?.priority === 2, orderReal.map((x: any) => x.name + ":" + x.priority).join(","));
   console.log("--- 4 combo builder");

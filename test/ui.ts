@@ -80,7 +80,7 @@ try {
   await evaljs(`(async()=>{const set=(n,v)=>{const e=document.querySelector('form[data-on=provider] [name='+n+']');e.value=v};set('name','UIProv');set('base_url','http://127.0.0.1:9091');set('api_key','sk-ui');set('models','mock-1, mock-9');document.querySelector('form[data-on=provider]').requestSubmit();})()`);
   await sleep(700);
   const toast = await evaljs("document.querySelector('#msg').textContent");
-  chk("provider created via form", /Saved prov-/.test(toast), toast);
+  chk("provider created via form", toast === "provider UIProv saved", toast);
   const after = await evaljs("document.querySelectorAll('#main table tr').length");
   chk("provider row added", after === before + 1, `${before} -> ${after}`);
   const rowText = await evaljs("document.querySelector('#main table').innerText");
@@ -96,7 +96,7 @@ try {
   await evaljs(`(async()=>{const b=[...document.querySelectorAll('[data-del=providers]')].find(b=>b.closest('tr').innerText.includes('UIProv'));b.click();})()`); await sleep(700);
   const toast2 = await evaljs("document.querySelector('#msg').textContent");
   const after2 = await evaljs("document.querySelectorAll('#main table tr').length");
-  chk("provider deleted via UI", toast2 === "Deleted" && after2 === before, `${toast2} rows=${after2}`);
+  chk("provider deleted via UI", toast2 === "provider deleted" && after2 === before, `${toast2} rows=${after2}`);
   // usage: month + day tables, stat cards, pager, hash routing #/usage/N
   await evaljs(`location.hash='#/usage'`); await sleep(600);
   const usageH2 = await evaljs("[...document.querySelectorAll('#main h2')].map(h=>h.textContent).join('|')");
