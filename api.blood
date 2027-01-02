@@ -216,7 +216,7 @@ pub fn api(meta: http.RequestMeta, req: http.Request) -> http.Response needs { s
                 }
             }
             if r.max_tokens < 0i64 { return json_err(400u16, "max_tokens must be 0 (unlimited) or a positive monthly token budget") }
-            if r.expires_at != "" && !is_iso_ts(r.expires_at) { return json_err(400u16, "expires_at must be an ISO 8601 timestamp or empty") }
+            if r.expires_at != "" && !is_iso_ts(r.expires_at) { return json_err(400u16, "expires_at must be an ISO 8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) or empty") }
             key_save(move r.clone())?
             return http.Response.json(200u16, IdResp { ok: true, id: r.id })
         }

@@ -379,21 +379,24 @@ fn month_days(y: i64, mo: i64) -> i64 {
     if mo == 4i64 || mo == 6i64 || mo == 9i64 || mo == 11i64 { 30i64 } else { 31i64 }
 }
 
-// `YYYY-MM-DDTHH:MM` (datetime-local), optionally with seconds/fraction/Z. Gate compares strings against
-// now_iso() (YYYY-MM-DDTHH:MM:SS.sssZ), which orders correctly for any of these prefixes.
+// `YYYY-MM-DDTHH:MM:SS[.fff]Z`, UTC only. The gate compares strings against now_iso()
+// (YYYY-MM-DDTHH:MM:SS.sssZ), which orders correctly for these; the dashboard converts its local input.
 pub fn is_iso_ts(s: str) -> bool {
-    if s.len() != 16u64 && s.len() < 19u64 { return false }
-    if s[4..5] != "-" || s[7..8] != "-" || s[10..11] != "T" || s[13..14] != ":" { return false }
+    if s.len() < 20u64 { return false }
+    // Compared as a string against UTC now_iso(), so the zone must be explicit.
+    if s[s.len()-1u64..s.len()] != "Z" { return false }
+    if s[4..5] != "-" || s[7..8] != "-" || s[10..11] != "T" || s[13..14] != ":" || s[16..17] != ":" { return false }
     let y = std.num.parse_i64(s[0..4]) ?? return false
     let mo = std.num.parse_i64(s[5..7]) ?? return false
     let d = std.num.parse_i64(s[8..10]) ?? return false
     let h = std.num.parse_i64(s[11..13]) ?? return false
     let mi = std.num.parse_i64(s[14..16]) ?? return false
     if mo < 1i64 || mo > 12i64 || d < 1i64 || d > month_days(y, mo) { return false }
-    if s.len() == 16u64 { return h <= 23i64 && mi <= 59i64 }
     if s[16..17] != ":" { return false }
     let sec = std.num.parse_i64(s[17..19]) ?? return false
-    h <= 23i64 && mi <= 59i64 && sec <= 59i64
+    if h > 23i64 || mi > 59i64 || sec > 59i64 { return false }
+    // Optional fractional seconds between SS and Z.
+    s.len() == 20u64 || (s[19..20] == "." && s.len() <= 24u64)
 }
 
 // Cross-dialect: translate the request body here; the response is translated per-flight in Xlate
@@ -607,13 +610,15 @@ test "seconds_until_month_end: end of month, leap Feb, 30-day month, garbage -> 
     assert(month_days(2000i64, 2i64) == 29i64 && month_days(1900i64, 2i64) == 28i64 && month_days(2026i64, 2i64) == 28i64)
 }
 
-test "is_iso_ts: datetime-local, with seconds, with Z; rejects bad month/day/hour and short strings" {
-    assert(is_iso_ts("2026-03-01T00:00"))
-    assert(is_iso_ts("2026-03-01T00:00:00"))
+test "is_iso_ts: UTC Z forms only (seconds, fractional); rejects zoneless, bad month/day/hour and short strings" {
+    assert(is_iso_ts("2026-03-01T00:00:00Z"))
     assert(is_iso_ts("2026-03-01T00:00:00.000Z"))
-    assert(!is_iso_ts("2026-13-01T00:00"))
-    assert(!is_iso_ts("2026-02-30T00:00"))
-    assert(!is_iso_ts("2026-03-01T24:00"))
+    assert(!is_iso_ts("2026-03-01T00:00"))
+    assert(!is_iso_ts("2026-03-01T00:00:00"))
+    assert(!is_iso_ts("2026-03-01T00:00:00+07:00"))
+    assert(!is_iso_ts("2026-13-01T00:00:00Z"))
+    assert(!is_iso_ts("2026-02-30T00:00:00Z"))
+    assert(!is_iso_ts("2026-03-01T24:00:00Z"))
     assert(!is_iso_ts("2026-03-01"))
     assert(!is_iso_ts("tomorrow"))
 }

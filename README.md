@@ -16,7 +16,7 @@ AI gateway for **custom providers only**: any OpenAI- or Anthropic-compatible en
 - Cross-dialect: an OpenAI client can hit an Anthropic provider and vice versa (stream + non-stream, tools).
   Upstream error bodies (status >= 400) pass through verbatim.
 - Combos: a named list of `{providerId, model, weight?}` steps. `kind` = `fallback` (first step, then next on failure), `round-robin` (start rotates each request) or `weighted` (start picked randomly by per-step `weight`, default 1); the remaining steps always serve as fallbacks. Circuit breaker opens a provider for 60s after 3 consecutive 5xx/transport failures.
-- API keys (`br-<hex>`) for clients, optional ACL `{"providers":[id],"combos":[name],"kinds":["llm"]}` (empty = allow all); optional monthly token budget (`max_tokens`, prompt + completion, resets on the 1st; 0 = unlimited, enforced before the upstream call so an over-budget key gets `429` + `Retry-After` instead of a bill) and expiry (`expires_at`, ISO 8601; an expired key gets `401`). Usage logged with prompt/completion tokens.
+- API keys (`br-<hex>`) for clients, optional ACL `{"providers":[id],"combos":[name],"kinds":["llm"]}` (empty = allow all); optional monthly token budget (`max_tokens`, prompt + completion, resets on the 1st; 0 = unlimited, enforced before the upstream call so an over-budget key gets `429` + `Retry-After` instead of a bill) and expiry (`expires_at`, ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`); an expired key gets `401`). Usage logged with prompt/completion tokens.
 - Dashboard at `/`: Home (base URL, endpoints, ready-to-copy curl + OpenAI/Anthropic SDK snippets with your first key), providers (add/edit/delete with a **Test provider** probe), keys, combos, plugins, usage (KPIs + per-day and per-month charts, last 1000 requests paged). Setup sets the password on first visit; dark/light theme toggle.
 - Plugins (dashboard toggles, `GET/POST /api/plugins`): agent skills (Ponytail, Caveman, RTK) prepended to the `system` prompt of every proxied request, in both dialects, with a variant selector. Loop Guard (on/off) appends a `[ROUTER NOTE]` correction to the last message when the history repeats a tool call or text loop. Circuit Breaker is a switch too (default on, same behaviour as before).
 
@@ -90,7 +90,7 @@ Gateway (`Authorization: Bearer br-...`): `/v1/chat/completions`, `/v1/messages`
 ```
 blood check
 blood test         # 56 unit (49 root + 7 site: auth, json, stream, translate, xlate, plugins, gateway; incl. property tests)
-bash test/e2e.sh   # everything: smoke (109 checks), dashboard ui.ts / ui-plugins.ts on the seeded db, ui6.ts on a fresh db, via headless chrome CDP
+bash test/e2e.sh   # everything: smoke (110 checks), dashboard ui.ts / ui-plugins.ts on the seeded db, ui6.ts on a fresh db, via headless chrome CDP
 bash test/footprint.sh  # heap idle/peak/after under 600 streamed requests at 50 concurrency (isolated instance)
 ```
 

@@ -216,6 +216,7 @@ pub fn key_save(move r: KeyRow) needs { sql.Db } fails { sql.Error } {
 
 pub fn key_delete(id: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("DELETE FROM api_keys WHERE id = ?", [sql.text(id)])?
+    let _ = sql.exec("DELETE FROM key_usage_daily WHERE key_id = ?", [sql.text(id)])?
 }
 
 // ---- per-key usage (key_usage_daily: one row per key per day, data = json {p, c, n}; permanent like usage_daily) ----
